@@ -1,0 +1,21 @@
+//! Everything Uniger does, without the window.
+//!
+//! The game folder is only ever changed by [`deploy`], and saves only by
+//! [`saves`], so those two modules hold the safety rules.
+
+pub mod archive;
+pub mod deploy;
+pub mod fsutil;
+pub mod games;
+pub mod launch;
+pub mod manager;
+pub mod r2modman;
+pub mod ror2;
+pub mod saves;
+pub mod settings;
+pub mod souls;
+pub mod steam;
+pub mod thunderstore;
+
+/// Reports progress of a long operation: a message, then done/total steps.
+pub type Progress<'a> = &'a (dyn Fn(&str, usize, usize) + Sync);

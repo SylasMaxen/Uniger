@@ -1,0 +1,388 @@
+//! Drives the app the way the window does, against made-up game folders and a
+//! local stand-in for Thunderstore. No real game or network is involved.
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::TcpListener;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use uniger_core::archive::write_zip;
+use uniger_core::fsutil::{slashed, walk_files};
+use uniger_core::games::GameId::{self, *};
+use uniger_core::manager::{Folders, Manager};
+use uniger_core::r2modman;
+use uniger_core::thunderstore::{Client, Sort};
+
+const ACCOUNT: &str = "76561198000000001";
+const DS3_ACCOUNT: &str = "0110000102345678";
+const QUIET: &(dyn Fn(&str, usize, usize) + Sync) = &|_, _, _| {};
+
+type Pages = Arc<Mutex<BTreeMap<String, Vec<u8>>>>;
+
+/// Serves `pages` by path. A POST stores its body as profile code "test-code-1".
+fn serve(pages: Pages) -> String {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = format!("http://{}", listener.local_addr().unwrap());
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let mut stream = stream.unwrap();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut first = String::new();
+            reader.read_line(&mut first).unwrap();
+            let mut length = 0;
+            loop {
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                if let Some(v) = line.to_lowercase().strip_prefix("content-length:") {
+                    length = v.trim().parse().unwrap();
+                }
+                if line.trim().is_empty() {
+                    break;
+                }
+            }
+            let mut body = vec![0; length];
+            reader.read_exact(&mut body).unwrap();
+            let path = first.split(' ').nth(1).unwrap_or("").to_string();
+            let mut pages = pages.lock().unwrap();
+            if first.starts_with("POST") {
+                pages.insert("/api/experimental/legacyprofile/get/test-code-1/".into(), body);
+                pages.insert(path.clone(), br#"{"key":"test-code-1"}"#.to_vec());
+            }
+            let (status, content) = match pages.get(&path) {
+                Some(content) => ("200 OK", content.clone()),
+                None => ("404 Not Found", Vec::new()),
+            };
+            write!(
+                stream,
+                "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                content.len()
+            )
+            .unwrap();
+            stream.write_all(&content).unwrap();
+        }
+    });
+    address
+}
+
+struct Rig {
+    dir: tempfile::TempDir,
+    app: Manager,
+    pages: Pages,
+}
+
+fn write(path: &Path, text: &str) {
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(path, text).unwrap();
+}
+
+fn snapshot(dir: &Path) -> BTreeMap<String, Vec<u8>> {
+    walk_files(dir).unwrap().iter().map(|p| (slashed(p), fs::read(dir.join(p)).unwrap())).collect()
+}
+
+fn package(name: &str, version: &str, deps: &[&str], zip: &[u8]) -> serde_json::Value {
+    serde_json::json!({
+        "full_name": name, "owner": name.rsplit_once('-').unwrap().0, "date_updated": "2026-01-01",
+        "versions": [{ "version_number": version, "description": "d", "icon": "", "dependencies": deps,
+                       "downloads": 1, "website_url": null, "file_size": zip.len() }],
+    })
+}
+
+impl Rig {
+    fn new() -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let at = |p: &str| dir.path().join(p);
+        let common = at("steam/steamapps/common");
+        write(&at("steam/steam.exe"), "");
+        for (id, folder, exe) in [
+            (1245620, "ELDEN RING", "Game/eldenring.exe"),
+            (374320, "DARK SOULS III", "Game/DarkSoulsIII.exe"),
+            (632360, "Risk of Rain 2", "Risk of Rain 2.exe"),
+        ] {
+            write(&common.join(folder).join(exe), "game");
+            write(
+                &at(&format!("steam/steamapps/appmanifest_{id}.acf")),
+                &format!("\"installdir\"\t\"{folder}\""),
+            );
+        }
+        write(&common.join("ELDEN RING/Game/start_protected_game.exe"), "anti-cheat");
+        write(&at("roaming/EldenRing").join(ACCOUNT).join("ER0000.sl2"), "vanilla ER");
+        write(&at("roaming/DarkSoulsIII").join(DS3_ACCOUNT).join("DS30000.sl2"), "vanilla DS3");
+        write(&at("local/garyttierney/me3/bin/me3.exe"), "");
+
+        let pages: Pages = Default::default();
+        let site = serve(pages.clone());
+        let folders = Folders { data: at("uniger"), app_data: at("roaming"), local_app_data: at("local") };
+        let client = Client::for_site(&at("uniger/cache"), &site);
+        let app = Manager::with(folders, client, |_| Ok(false));
+        app.set_steam(Some(&at("steam"))).unwrap();
+
+        let loader = write_zip([
+            ("manifest.json", b"{}".as_slice()),
+            ("BepInExPack/winhttp.dll", b"loader"),
+            ("BepInExPack/doorstop_config.ini", b"[General]\ntarget_assembly=x"),
+            ("BepInExPack/BepInEx/core/BepInEx.Preloader.dll", b"core"),
+            ("BepInExPack/BepInEx/config/BepInEx.cfg", b"default"),
+        ])
+        .unwrap();
+        let item = write_zip([("plugins/Items.dll", b"items".as_slice()), ("config/items.cfg", b"default")])
+            .unwrap();
+        let list = serde_json::to_vec(&serde_json::json!([
+            package("bbepis-BepInExPack", "5.4.2122", &[], &loader),
+            package("Some-Team-Items", "1.2.3", &["bbepis-BepInExPack-5.4.2100"], &item),
+        ]))
+        .unwrap();
+        let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        gz.write_all(&list).unwrap();
+        {
+            let mut p = pages.lock().unwrap();
+            p.insert(
+                "/c/riskofrain2/api/v1/package-listing-index/".into(),
+                format!("[\"{site}/part\"]").into_bytes(),
+            );
+            p.insert("/part".into(), gz.finish().unwrap());
+            p.insert("/package/download/bbepis/BepInExPack/5.4.2122/".into(), loader);
+            p.insert("/package/download/Some-Team/Items/1.2.3/".into(), item);
+        }
+        Rig { app, pages, dir }
+    }
+
+    fn at(&self, path: &str) -> PathBuf {
+        self.dir.path().join(path)
+    }
+
+    fn game(&self, folder: &str) -> PathBuf {
+        self.at("steam/steamapps/common").join(folder)
+    }
+
+    fn args(&self, game: GameId) -> String {
+        let plan = self.app.current_plan(game).unwrap();
+        let args: Vec<_> = plan.args.iter().map(|a| a.to_string_lossy()).collect();
+        format!("{} {}", plan.program.file_name().unwrap().to_string_lossy(), args.join(" "))
+    }
+}
+
+fn souls_round_trip(game: GameId, folder: &str, save: &str, me3_name: &str, app_id: &str) {
+    let r = Rig::new();
+    let untouched = snapshot(&r.game(folder));
+    let save = r.at(save);
+    let vanilla = fs::read(&save).unwrap();
+    assert_eq!(r.args(game), format!("steam.exe -applaunch {app_id}"));
+
+    let archive = r.at("Mod.zip");
+    fs::write(&archive, write_zip([("parts/a.dcx", b"x".as_slice())]).unwrap()).unwrap();
+    r.app.create_profile(game, "Run").unwrap();
+    r.app.edit_souls(game, "Run", |p, dir| p.add_mod(dir, &archive).map(|_| ())).unwrap();
+    r.app.switch(game, Some("Run")).unwrap();
+
+    let args = r.args(game);
+    assert!(args.starts_with(&format!("me3.exe launch --game {me3_name} --profile ")), "{args}");
+    assert!(!args.contains("--online") && !args.contains("--exe"), "{args}");
+    let me3 = fs::read_to_string(r.at("uniger/profiles").join(game.slug()).join("Run/uniger.me3")).unwrap();
+    assert!(me3.contains("start_online = false"));
+
+    let modded = save.with_file_name(r.app.souls_view(game, "Run").unwrap().save_file);
+    assert_eq!(fs::read(&modded).unwrap(), vanilla);
+    fs::write(&modded, "modded progress").unwrap();
+    for _ in 0..10 {
+        assert!(r.app.switch(game, None).unwrap().is_empty());
+        assert_eq!(r.args(game), format!("steam.exe -applaunch {app_id}"));
+        r.app.switch(game, Some("Run")).unwrap();
+    }
+    r.app.switch(game, None).unwrap();
+    assert_eq!(fs::read(&save).unwrap(), vanilla);
+    assert_eq!(fs::read(&modded).unwrap(), b"modded progress");
+    assert_eq!(snapshot(&r.game(folder)), untouched);
+}
+
+#[test]
+fn elden_ring_switches_save_and_anti_cheat_together() {
+    let save = format!("roaming/EldenRing/{ACCOUNT}/ER0000.sl2");
+    souls_round_trip(EldenRing, "ELDEN RING", &save, "eldenring", "1245620");
+}
+
+#[test]
+fn dark_souls_3_switches_save_and_stays_offline() {
+    let save = format!("roaming/DarkSoulsIII/{DS3_ACCOUNT}/DS30000.sl2");
+    souls_round_trip(DarkSouls3, "DARK SOULS III", &save, "darksouls3", "374320");
+}
+
+#[test]
+fn a_changed_vanilla_save_is_pointed_out_and_can_be_restored() {
+    let r = Rig::new();
+    let save = r.at("roaming/EldenRing").join(ACCOUNT).join("ER0000.sl2");
+    r.app.create_profile(EldenRing, "Run").unwrap();
+    r.app.switch(EldenRing, Some("Run")).unwrap();
+    fs::write(&save, "overwritten").unwrap();
+    assert_eq!(r.app.switch(EldenRing, None).unwrap().len(), 1);
+    let oldest = r.app.saves_view(EldenRing).unwrap().backups.pop().unwrap();
+    r.app.restore_save(EldenRing, &oldest.id, ACCOUNT, "ER0000.sl2").unwrap();
+    assert_eq!(fs::read_to_string(&save).unwrap(), "vanilla ER");
+}
+
+#[test]
+fn vanilla_is_held_back_when_mods_are_left_in_the_game_folder() {
+    let r = Rig::new();
+    write(&r.game("ELDEN RING").join("Game/dinput8.dll"), "loader");
+    let result = r.app.launch(EldenRing, false).unwrap();
+    assert!(!result.started);
+    assert_eq!(result.concerns.len(), 1);
+}
+
+#[test]
+fn nothing_changes_while_the_game_runs() {
+    let r = Rig::new();
+    r.app.create_profile(EldenRing, "Run").unwrap();
+    let folders = Folders { data: r.at("uniger"), app_data: r.at("roaming"), local_app_data: r.at("local") };
+    let busy = Manager::with(folders, Client::new(&r.at("cache")), |_| Ok(true));
+    assert!(busy.switch(EldenRing, Some("Run")).unwrap_err().to_string().contains("is running"));
+    assert!(busy.launch(EldenRing, true).is_err());
+    assert!(busy.overview().unwrap().games[0].active.is_none());
+}
+
+#[test]
+fn risk_of_rain_installs_switches_and_returns_to_vanilla() {
+    let r = Rig::new();
+    let game = r.game("Risk of Rain 2");
+    let untouched = snapshot(&game);
+    r.app.create_profile(RiskOfRain2, "Friends").unwrap();
+    assert!(r.app.switch(RiskOfRain2, Some("Friends")).is_err(), "no loader yet");
+    assert!(r.app.overview().unwrap().games[2].active.is_none());
+
+    assert_eq!(r.app.search("items", Sort::Downloads, 0, QUIET).unwrap().total, 1);
+    r.app.install("Friends", &["Some-Team-Items".into()], QUIET).unwrap();
+    let profile = r.at("uniger/profiles/risk-of-rain2/Friends");
+    let files: Vec<String> = snapshot(&profile).into_keys().collect();
+    assert_eq!(
+        files,
+        [
+            "BepInEx/config/BepInEx.cfg",
+            "BepInEx/config/items.cfg",
+            "BepInEx/core/BepInEx.Preloader.dll",
+            "BepInEx/plugins/Some-Team-Items/Items.dll",
+            "_state/bbepis-BepInExPack-state.yml",
+            "doorstop_config.ini",
+            "mods.yml",
+            "winhttp.dll",
+        ]
+    );
+
+    for _ in 0..50 {
+        r.app.switch(RiskOfRain2, Some("Friends")).unwrap();
+        assert_eq!(fs::read_to_string(game.join("winhttp.dll")).unwrap(), "loader");
+        r.app.switch(RiskOfRain2, None).unwrap();
+        assert_eq!(snapshot(&game), untouched);
+    }
+    r.app.switch(RiskOfRain2, Some("Friends")).unwrap();
+    let args = r.args(RiskOfRain2);
+    assert!(
+        args.starts_with("steam.exe -applaunch 632360 --doorstop-enabled true --doorstop-target-assembly "),
+        "{args}"
+    );
+    assert!(args.ends_with("BepInEx.Preloader.dll"), "{args}");
+    assert!(r.app.delete_profile(RiskOfRain2, "Friends").is_err(), "active");
+    r.app.rename_profile(RiskOfRain2, "Friends", "Pals").unwrap();
+    assert!(r.args(RiskOfRain2).contains("Pals"));
+}
+
+#[test]
+fn toggling_updating_and_removing_risk_of_rain_mods() {
+    let r = Rig::new();
+    r.app.create_profile(RiskOfRain2, "P").unwrap();
+    r.app.install("P", &["Some-Team-Items".into()], QUIET).unwrap();
+    let plugins = r.at("uniger/profiles/risk-of-rain2/P/BepInEx/plugins/Some-Team-Items");
+    let config = r.at("uniger/profiles/risk-of-rain2/P/BepInEx/config/items.cfg");
+    fs::write(&config, "mine").unwrap();
+
+    r.app.set_mod_enabled("P", "Some-Team-Items", false).unwrap();
+    assert!(plugins.join("Items.dll.old").is_file() && !plugins.join("Items.dll").exists());
+    // Installing again keeps it off and keeps the player's settings.
+    r.app.install("P", &["Some-Team-Items".into()], QUIET).unwrap();
+    assert!(plugins.join("Items.dll.old").is_file() && !plugins.join("Items.dll").exists());
+    assert_eq!(fs::read_to_string(&config).unwrap(), "mine");
+    r.app.set_mod_enabled("P", "Some-Team-Items", true).unwrap();
+    assert!(plugins.join("Items.dll").is_file());
+
+    assert!(r.app.set_mod_enabled("P", "bbepis-BepInExPack", false).is_err());
+    let view = r.app.unity_view("P").unwrap();
+    assert_eq!(view[0].needed_by, ["Some-Team-Items"]);
+    r.app.uninstall("P", "Some-Team-Items").unwrap();
+    r.app.uninstall("P", "bbepis-BepInExPack").unwrap();
+    let left: Vec<String> = snapshot(&r.at("uniger/profiles/risk-of-rain2/P")).into_keys().collect();
+    assert_eq!(left, ["BepInEx/config/BepInEx.cfg", "BepInEx/config/items.cfg", "mods.yml"]);
+}
+
+#[test]
+fn a_profile_code_recreates_the_profile() {
+    let r = Rig::new();
+    r.app.create_profile(RiskOfRain2, "Mine").unwrap();
+    r.app.install("Mine", &["Some-Team-Items".into()], QUIET).unwrap();
+    r.app.set_mod_enabled("Mine", "Some-Team-Items", false).unwrap();
+    write(&r.at("uniger/profiles/risk-of-rain2/Mine/BepInEx/config/items.cfg"), "tuned");
+    let code = r.app.export_code("Mine").unwrap();
+    assert_eq!(code, "test-code-1");
+
+    let shared = r.app.open_code(&code).unwrap();
+    let view = r.app.describe_shared(&shared, QUIET).unwrap();
+    assert_eq!((view.mods.len(), view.unavailable.len()), (2, 0));
+    r.app.import_shared(&shared, "Copy", QUIET).unwrap();
+    let (mut a, mut b) = (
+        snapshot(&r.at("uniger/profiles/risk-of-rain2/Mine")),
+        snapshot(&r.at("uniger/profiles/risk-of-rain2/Copy")),
+    );
+    // The lists differ only in install times.
+    a.remove("mods.yml");
+    b.remove("mods.yml");
+    assert_eq!(a, b);
+    assert!(r.app.open_code("not a code!").is_err());
+
+    // A failed import leaves no half-made profile.
+    r.pages.lock().unwrap().remove("/package/download/Some-Team/Items/1.2.3/");
+    fs::remove_dir_all(r.at("uniger/cache/packages")).unwrap();
+    assert!(r.app.import_shared(&shared, "Broken", QUIET).is_err());
+    assert_eq!(r.app.overview().unwrap().games[2].profiles, ["Copy", "Mine"]);
+}
+
+#[test]
+fn r2modman_profiles_can_be_copied_or_used_in_place() {
+    let r = Rig::new();
+    r.app.create_profile(RiskOfRain2, "Seed").unwrap();
+    r.app.install("Seed", &["Some-Team-Items".into()], QUIET).unwrap();
+    let theirs = r.at("roaming/r2modmanPlus-local/RiskOfRain2/profiles");
+    assert!(r.app.share_r2modman_folder(true).is_err(), "r2modman isn't there");
+    for (path, data) in snapshot(&r.at("uniger/profiles/risk-of-rain2/Seed")) {
+        let to = theirs.join("Default").join(path);
+        fs::create_dir_all(to.parent().unwrap()).unwrap();
+        fs::write(to, data).unwrap();
+    }
+    let before = snapshot(&theirs);
+    r.app.copy_from_r2modman("Default", "From r2modman").unwrap();
+    assert_eq!(r.app.unity_view("From r2modman").unwrap().len(), 2);
+    assert_eq!(snapshot(&theirs), before);
+
+    r.app.switch(RiskOfRain2, Some("Seed")).unwrap();
+    r.app.share_r2modman_folder(true).unwrap();
+    let game = &r.app.overview().unwrap().games[2];
+    assert_eq!(
+        (game.active.as_deref(), game.profiles.as_slice()),
+        (None, ["Default".to_string()].as_slice())
+    );
+    assert!(!r.game("Risk of Rain 2").join("winhttp.dll").exists());
+    r.app.set_mod_enabled("Default", "Some-Team-Items", false).unwrap();
+    assert!(!r2modman::read_mods(&theirs.join("Default")).unwrap()[1].enabled);
+}
+
+#[test]
+fn a_7z_mod_can_be_added() {
+    let r = Rig::new();
+    write(&r.at("src/Pack/parts/a.dcx"), "armor");
+    sevenz_rust2::compress_to_path(r.at("src"), r.at("Armor.7z")).unwrap();
+    r.app.create_profile(DarkSouls3, "Run").unwrap();
+    r.app.edit_souls(DarkSouls3, "Run", |p, dir| p.add_mod(dir, &r.at("Armor.7z")).map(|_| ())).unwrap();
+    let view = r.app.souls_view(DarkSouls3, "Run").unwrap();
+    assert_eq!(view.mods[0].parts[0].path, "Pack");
+    assert_eq!(
+        fs::read_to_string(r.at("uniger/profiles/dark-souls3/Run/mods/armor/Pack/parts/a.dcx")).unwrap(),
+        "armor"
+    );
+}

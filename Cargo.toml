@@ -1,0 +1,14 @@
+[workspace]
+resolver = "3"
+members = ["crates/uniger-core", "src-tauri"]
+# `cargo test` with no arguments covers the logic without needing a webview.
+default-members = ["crates/uniger-core"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[profile.release]
+lto = "thin"
+strip = true
