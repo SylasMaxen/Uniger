@@ -1,5 +1,5 @@
 import { ask, h, notify } from "./dom.js";
-import { soulsMods, soulsSaves } from "./souls.js";
+import { findMods, soulsMods, soulsSaves } from "./souls.js";
 import { getMods, sharing, unityMods } from "./unity.js";
 
 const { invoke } = window.__TAURI__.core;
@@ -102,10 +102,11 @@ function drawRail() {
 
 async function gamePage(game) {
   const profile = view.profile;
-  const tabs = game.isSouls ? (profile === null ? ["Saves"] : ["Mods", "Saves"]) : profile === null ? [] : ["Mods", "Get mods", "Share"];
+  const tabs = game.isSouls ? (profile === null ? ["Saves"] : ["Mods", "Find mods", "Saves"]) : profile === null ? [] : ["Mods", "Get mods", "Share"];
   const tab = tabs.includes(view.tab) ? view.tab : tabs[0];
   const pages = {
     Mods: game.isSouls ? soulsMods : unityMods,
+    "Find mods": findMods,
     Saves: soulsSaves,
     "Get mods": getMods,
     Share: sharing,

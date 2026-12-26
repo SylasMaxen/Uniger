@@ -30,6 +30,10 @@ Mods are programs. Uniger can't tell whether one is malicious.
 - Profiles can be copied from r2modman, or Uniger can use r2modman's folder directly (Settings).
 - A shared profile can only bring settings files. Programs and mod loader settings inside one are ignored.
 
+## Nexus Mods
+
+Elden Ring and Dark Souls III profiles have a **Find mods** tab that searches Nexus Mods by name. It opens the mod's page in your browser. Uniger doesn't download from Nexus, so add the downloaded file in the **Mods** tab.
+
 ## Using it
 
 1. Install [me3](https://me3.help/) if you want to mod Elden Ring or Dark Souls III.
