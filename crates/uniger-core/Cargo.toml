@@ -20,6 +20,7 @@ ureq = { version = "3", features = ["gzip", "json"] }
 zip = { version = "9", default-features = false, features = ["deflate"] }
 
 [target.'cfg(windows)'.dependencies]
+keyring = { version = "3", default-features = false, features = ["windows-native"] }
 winreg = "0.56"
 
 [dev-dependencies]

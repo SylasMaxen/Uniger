@@ -10,17 +10,21 @@ use std::sync::{Arc, Mutex};
 use uniger_core::archive::write_zip;
 use uniger_core::fsutil::{slashed, walk_files};
 use uniger_core::games::GameId::{self, *};
+use uniger_core::gist::{Gists, Tokens};
 use uniger_core::manager::{Folders, Manager};
 use uniger_core::r2modman;
+use uniger_core::sync::Kind;
 use uniger_core::thunderstore::{Client, Sort};
 
 const ACCOUNT: &str = "76561198000000001";
 const DS3_ACCOUNT: &str = "0110000102345678";
+const GIST: &str = "0123456789abcdef0123456789abcdef";
 const QUIET: &(dyn Fn(&str, usize, usize) + Sync) = &|_, _, _| {};
 
 type Pages = Arc<Mutex<BTreeMap<String, Vec<u8>>>>;
 
-/// Serves `pages` by path. A POST stores its body as profile code "test-code-1".
+/// Serves `pages` by path. A POST stores its body as profile code "test-code-1",
+/// and gists can be created, changed and deleted.
 fn serve(pages: Pages) -> String {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let address = format!("http://{}", listener.local_addr().unwrap());
@@ -31,12 +35,14 @@ fn serve(pages: Pages) -> String {
             let mut first = String::new();
             reader.read_line(&mut first).unwrap();
             let mut length = 0;
+            let mut authorized = false;
             loop {
                 let mut line = String::new();
                 reader.read_line(&mut line).unwrap();
                 if let Some(v) = line.to_lowercase().strip_prefix("content-length:") {
                     length = v.trim().parse().unwrap();
                 }
+                authorized |= line.to_lowercase().starts_with("authorization: bearer test_token");
                 if line.trim().is_empty() {
                     break;
                 }
@@ -45,7 +51,20 @@ fn serve(pages: Pages) -> String {
             reader.read_exact(&mut body).unwrap();
             let path = first.split(' ').nth(1).unwrap_or("").to_string();
             let mut pages = pages.lock().unwrap();
-            if first.starts_with("POST") {
+            let verb = first.split(' ').next().unwrap_or("");
+            if path.starts_with("/gists") && verb != "GET" {
+                assert!(authorized, "changing a gist needs the token");
+                let page = format!("/gists/{GIST}");
+                if verb == "DELETE" {
+                    pages.remove(&page);
+                } else {
+                    let mut gist: serde_json::Value = serde_json::from_slice(&body).unwrap();
+                    gist["id"] = GIST.into();
+                    let gist = serde_json::to_vec(&gist).unwrap();
+                    pages.insert(page, gist.clone());
+                    pages.insert("/gists".into(), gist);
+                }
+            } else if verb == "POST" {
                 pages.insert("/api/experimental/legacyprofile/get/test-code-1/".into(), body);
                 pages.insert(path.clone(), br#"{"key":"test-code-1"}"#.to_vec());
             }
@@ -114,7 +133,8 @@ impl Rig {
         let site = serve(pages.clone());
         let folders = Folders { data: at("uniger"), app_data: at("roaming"), local_app_data: at("local") };
         let client = Client::for_site(&at("uniger/cache"), &site);
-        let app = Manager::with(folders, client, |_| Ok(false));
+        let gists = Gists::for_site(&site, &site, Tokens::memory());
+        let app = Manager::with(folders, client, gists, |_| Ok(false));
         app.set_steam(Some(&at("steam"))).unwrap();
 
         let loader = write_zip([
@@ -234,7 +254,8 @@ fn nothing_changes_while_the_game_runs() {
     let r = Rig::new();
     r.app.create_profile(EldenRing, "Run").unwrap();
     let folders = Folders { data: r.at("uniger"), app_data: r.at("roaming"), local_app_data: r.at("local") };
-    let busy = Manager::with(folders, Client::new(&r.at("cache")), |_| Ok(true));
+    let busy =
+        Manager::with(folders, Client::new(&r.at("cache")), Gists::new(Tokens::memory()), |_| Ok(true));
     assert!(busy.switch(EldenRing, Some("Run")).unwrap_err().to_string().contains("is running"));
     assert!(busy.launch(EldenRing, true).is_err());
     assert!(busy.overview().unwrap().games[0].active.is_none());
@@ -385,4 +406,120 @@ fn a_7z_mod_can_be_added() {
         fs::read_to_string(r.at("uniger/profiles/dark-souls3/Run/mods/armor/Pack/parts/a.dcx")).unwrap(),
         "armor"
     );
+}
+
+/// Publishes a newer Items mod on the stand-in Thunderstore.
+fn release_items(r: &Rig, version: &str) {
+    let zip = write_zip([("plugins/Items.dll", version.as_bytes())]).unwrap();
+    let mut pages = r.pages.lock().unwrap();
+    let mut gz = Vec::new();
+    flate2::read::GzDecoder::new(&pages["/part"][..]).read_to_end(&mut gz).unwrap();
+    let mut list: serde_json::Value = serde_json::from_slice(&gz).unwrap();
+    let new = package("Some-Team-Items", version, &["bbepis-BepInExPack-5.4.2100"], &zip);
+    list[1]["versions"].as_array_mut().unwrap().insert(0, new["versions"][0].clone());
+    pages.insert("/part".into(), serde_json::to_vec(&list).unwrap());
+    pages.insert(format!("/package/download/Some-Team/Items/{version}/"), zip);
+}
+
+fn connect(r: &Rig) {
+    r.pages.lock().unwrap().insert("/user".into(), br#"{"login":"Boss"}"#.to_vec());
+    r.app.connect_github("test_token").unwrap();
+    assert_eq!(r.app.overview().unwrap().github.as_deref(), Some("Boss"));
+}
+
+#[test]
+fn a_synced_risk_of_rain_profile_warns_and_updates_itself() {
+    let r = Rig::new();
+    let items = ["Some-Team-Items".to_string()];
+    r.app.create_profile(RiskOfRain2, "Mine").unwrap();
+    r.app.install("Mine", &items, QUIET).unwrap();
+    assert!(r.app.publish(RiskOfRain2, "Mine").is_err(), "GitHub isn't connected");
+    assert!(r.app.sync_status(RiskOfRain2, "Mine", true).unwrap().is_none());
+    connect(&r);
+    let link = r.app.publish(RiskOfRain2, "Mine").unwrap();
+    assert!(!r.app.sync_status(RiskOfRain2, "Mine", true).unwrap().unwrap().unpublished);
+    assert!(r.app.delete_profile(RiskOfRain2, "Mine").is_err(), "still shared");
+
+    let preview = r.app.preview_sync(&link).unwrap();
+    assert_eq!((preview.name.as_str(), preview.mods.len(), preview.settings_files), ("Mine", 2, 2));
+    r.app.join_sync(&link, "Ours", QUIET).unwrap();
+    let status = |fresh| r.app.sync_status(RiskOfRain2, "Ours", fresh).unwrap().unwrap();
+    assert!(!status(true).is_outdated());
+
+    // The player tunes one file, and the manager later changes the other.
+    let folder = |name: &str| r.at("uniger/profiles/risk-of-rain2").join(name);
+    write(&folder("Ours").join("BepInEx/config/items.cfg"), "my own");
+    write(&folder("Mine").join("BepInEx/config/BepInEx.cfg"), "from the manager");
+    release_items(&r, "1.3.0");
+    r.app.refresh_index(QUIET).unwrap();
+    r.app.install("Mine", &items, QUIET).unwrap();
+    assert!(r.app.sync_status(RiskOfRain2, "Mine", true).unwrap().unwrap().unpublished);
+    assert!(!status(true).is_outdated(), "not published yet");
+    assert_eq!(r.app.publish(RiskOfRain2, "Mine").unwrap(), link);
+
+    r.app.switch(RiskOfRain2, Some("Ours")).unwrap();
+    let held = r.app.launch(RiskOfRain2, false).unwrap();
+    assert!(!held.started);
+    let view = held.sync.unwrap();
+    assert_eq!((view.changes.len(), view.changes[0].kind, view.settings_files), (1, Kind::Outdated, 1));
+
+    assert!(r.app.update_from_shared(RiskOfRain2, "Ours", QUIET).unwrap().is_empty());
+    assert!(!status(true).is_outdated());
+    let read = |path: &str| fs::read_to_string(folder("Ours").join(path)).unwrap();
+    assert_eq!(read("BepInEx/plugins/Some-Team-Items/Items.dll"), "1.3.0");
+    assert_eq!(read("BepInEx/config/BepInEx.cfg"), "from the manager");
+    assert_eq!(read("BepInEx/config/items.cfg"), "my own");
+
+    // Turned off, then removed.
+    r.app.set_mod_enabled("Mine", &items[0], false).unwrap();
+    r.app.publish(RiskOfRain2, "Mine").unwrap();
+    assert_eq!(status(true).changes[0].kind, Kind::Setup);
+    r.app.update_from_shared(RiskOfRain2, "Ours", QUIET).unwrap();
+    assert!(!status(true).is_outdated());
+    r.app.uninstall("Mine", &items[0]).unwrap();
+    r.app.publish(RiskOfRain2, "Mine").unwrap();
+    assert_eq!(status(true).changes[0].kind, Kind::Removed);
+    r.app.update_from_shared(RiskOfRain2, "Ours", QUIET).unwrap();
+    assert!(!status(true).is_outdated());
+    assert!(!folder("Ours").join("BepInEx/plugins/Some-Team-Items").exists());
+
+    // Without the shared profile there is an error to show, but nothing to hold a launch.
+    r.app.stop_sync(RiskOfRain2, "Mine").unwrap();
+    let view = status(true);
+    assert!(view.error.is_some() && !view.is_outdated());
+    r.app.stop_sync(RiskOfRain2, "Ours").unwrap();
+    assert!(r.app.sync_status(RiskOfRain2, "Ours", true).unwrap().is_none());
+}
+
+#[test]
+fn a_synced_elden_ring_profile_lists_what_to_download() {
+    let r = Rig::new();
+    let add = |profile: &str, file: &str, content: &[u8]| {
+        let archive = r.at(file);
+        fs::write(&archive, write_zip([("parts/a.dcx", content)]).unwrap()).unwrap();
+        r.app.edit_souls(EldenRing, profile, |p, dir| p.add_mod(dir, &archive).map(|_| ())).unwrap();
+    };
+    r.app.create_profile(EldenRing, "Mine").unwrap();
+    add("Mine", "Armor-42-1-0-1718000000.zip", b"v1");
+    connect(&r);
+    let link = r.app.publish(EldenRing, "Mine").unwrap();
+    r.app.join_sync(&link, "Ours", QUIET).unwrap();
+    let changes = || r.app.sync_status(EldenRing, "Ours", true).unwrap().unwrap().changes;
+    let missing = changes();
+    assert_eq!((missing[0].kind, missing[0].nexus_mod, missing[0].by_hand), (Kind::New, Some(42), true));
+    add("Ours", "Armor-42-1-0-1718000000 (1).zip", b"v1");
+    assert!(changes().is_empty());
+
+    add("Mine", "Armor-42-1-1-1719000000.zip", b"v2");
+    r.app.edit_souls(EldenRing, "Mine", |p, dir| p.remove_mod(dir, "armor")).unwrap();
+    r.app.publish(EldenRing, "Mine").unwrap();
+    assert_eq!(changes()[0].detail, "You have 1.0, the shared profile has 1.1");
+    r.app.switch(EldenRing, Some("Ours")).unwrap();
+    assert!(!r.app.launch(EldenRing, false).unwrap().started);
+
+    add("Ours", "Armor-42-1-1-1719000000.zip", b"v2");
+    assert_eq!(changes()[0].kind, Kind::Removed);
+    r.app.update_from_shared(EldenRing, "Ours", QUIET).unwrap();
+    assert!(changes().is_empty());
+    assert!(r.app.publish(EldenRing, "Ours").is_err(), "only the manager publishes");
 }

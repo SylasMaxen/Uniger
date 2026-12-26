@@ -7,6 +7,7 @@ pub mod archive;
 pub mod deploy;
 pub mod fsutil;
 pub mod games;
+pub mod gist;
 pub mod launch;
 pub mod manager;
 pub mod r2modman;
@@ -15,6 +16,7 @@ pub mod saves;
 pub mod settings;
 pub mod souls;
 pub mod steam;
+pub mod sync;
 pub mod thunderstore;
 
 /// Reports progress of a long operation: a message, then done/total steps.
