@@ -4,7 +4,7 @@
 //! them, so the game folder is never changed.
 
 use crate::archive::{MOD_LIMITS, extract};
-use crate::fsutil::{now_millis, sha256_file, slashed, walk_files, write_atomic};
+use crate::fsutil::{now_millis, sha256_bytes, sha256_file, slashed, walk_files, write_atomic};
 use crate::games::{GameId, Souls};
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
@@ -74,6 +74,20 @@ pub struct SoulsMod {
     pub parts: Vec<Part>,
     /// Hash of the archive it came from, if it came from one.
     pub archive_sha256: Option<String>,
+    /// Hash of its files as they were added, so later edits to its settings
+    /// don't make it look like another version.
+    #[serde(default)]
+    pub content_sha256: Option<String>,
+    /// Where it came from on Nexus Mods, if the file name said so.
+    #[serde(default)]
+    pub nexus: Option<NexusFile>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NexusFile {
+    pub mod_id: u32,
+    pub version: String,
 }
 
 /// Something inside a mod that me3 can load.
@@ -184,15 +198,37 @@ fn slug(name: &str) -> String {
     if short.is_empty() { "mod".into() } else { short.trim_end_matches('-').to_string() }
 }
 
-/// Drops the numbers Nexus Mods adds: `Name-<mod id>-<version>-<timestamp>`.
-fn tidy_name(name: &str) -> String {
-    let parts: Vec<&str> = name.split('-').collect();
+/// Splits off the numbers Nexus Mods adds: `Name-<mod id>-<version>-<timestamp>`.
+fn read_name(file: &str) -> (String, Option<NexusFile>) {
+    // Browsers add " (1)" when a file is downloaded twice.
+    let stem = match file.rsplit_once(" (") {
+        Some((stem, n)) if n.strip_suffix(')').is_some_and(|n| n.parse::<u32>().is_ok()) => stem,
+        _ => file,
+    };
+    let parts: Vec<&str> = stem.split('-').collect();
     let is_number = |s: &&str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
     let stamped = parts.last().is_some_and(|l| is_number(l) && l.len() == 10);
     match parts.iter().skip(1).position(is_number) {
-        Some(i) if stamped => parts[..=i].join("-").trim().to_string(),
-        _ => name.to_string(),
+        Some(i) if stamped => {
+            let version = parts.get(i + 2..parts.len() - 1).unwrap_or_default().join(".");
+            // With only one number, it's the time and not a mod.
+            let mod_id = parts[i + 1].parse().ok().filter(|_| i + 2 < parts.len());
+            let nexus = mod_id.map(|mod_id| NexusFile { mod_id, version });
+            (parts[..=i].join("-").trim().to_string(), nexus)
+        }
+        _ => (file.to_string(), None),
     }
+}
+
+/// Hash of a mod's files, whichever folder they are wrapped in.
+fn content_hash(dir: &Path) -> Result<String> {
+    let mut files = Vec::new();
+    for file in walk_files(dir)? {
+        let name = file.file_name().context("file has no name")?.to_string_lossy().to_lowercase();
+        files.push(format!("{name} {}", sha256_file(&dir.join(&file))?));
+    }
+    files.sort();
+    Ok(sha256_bytes(files.join("\n").as_bytes()))
 }
 
 impl SoulsProfile {
@@ -243,14 +279,16 @@ impl SoulsProfile {
         }
         let parts = find_parts(&content)?;
         let stem = if source.is_dir() { source.file_name() } else { source.file_stem() };
-        let name = stem.map(|s| tidy_name(&s.to_string_lossy())).unwrap_or_else(|| "Mod".into());
+        let (name, nexus) =
+            stem.map(|s| read_name(&s.to_string_lossy())).unwrap_or_else(|| ("Mod".into(), None));
+        let content_sha256 = Some(content_hash(&content)?);
         let base = slug(&name);
         let id = std::iter::once(base.clone())
             .chain((2..).map(|n| format!("{base}-{n}")))
             .find(|id| !mods.join(id).exists())
             .expect("there is always a free number");
         fs::rename(&content, mods.join(&id))?;
-        self.mods.push(SoulsMod { id, name, enabled: true, parts, archive_sha256 });
+        self.mods.push(SoulsMod { id, name, enabled: true, parts, archive_sha256, content_sha256, nexus });
         self.save(dir)?;
         Ok(self.mods.last().expect("just added"))
     }
@@ -478,10 +516,17 @@ path = "mods/cool-mod-v1-2/tweak.dll"
     }
 
     #[test]
-    fn nexus_numbers_are_dropped_from_names() {
-        assert_eq!(tidy_name("Clever's Moveset-1928-25-1-1718000000"), "Clever's Moveset");
-        assert_eq!(tidy_name("Semi-Auto-77-v2-1718000000"), "Semi-Auto");
-        assert_eq!(tidy_name("Mod-2-final"), "Mod-2-final");
+    fn nexus_numbers_are_read_from_names() {
+        let read = |file: &str| {
+            let (name, nexus) = read_name(file);
+            (name, nexus.map(|n| (n.mod_id, n.version)))
+        };
+        let full = ("Clever's Moveset".to_string(), Some((1928, "25.1".to_string())));
+        assert_eq!(read("Clever's Moveset-1928-25-1-1718000000"), full);
+        assert_eq!(read("Clever's Moveset-1928-25-1-1718000000 (1)"), full);
+        assert_eq!(read("Semi-Auto-77-v2-1718000000"), ("Semi-Auto".into(), Some((77, "v2".into()))));
+        assert_eq!(read("Mod-1718000000"), ("Mod".into(), None));
+        assert_eq!(read("Mod-2-final"), ("Mod-2-final".into(), None));
     }
 
     #[test]

@@ -29,7 +29,7 @@ button.main:hover:not(:disabled) { filter: brightness(1.08); }
 button.plain { background: none; border-color: transparent; color: var(--quiet); padding: 6px 8px; }
 button.plain:hover:not(:disabled) { color: var(--text); border-color: transparent; }
 :focus-visible { outline: 2px solid var(--tint); outline-offset: 2px; }
-input[type=text], input[type=search], select { background: var(--ground); border: 1px solid var(--line); border-radius: 6px; padding: 7px 10px; min-width: 0; }
+input[type=text], input[type=password], input[type=search], select { background: var(--ground); border: 1px solid var(--line); border-radius: 6px; padding: 7px 10px; min-width: 0; }
 input[type=checkbox] { accent-color: var(--tint); width: 16px; height: 16px; margin: 0; flex: none; }
 
 #rail { background: var(--raised); border-right: 1px solid var(--line); padding: 16px 10px; display: flex; flex-direction: column; gap: 4px; }
@@ -46,6 +46,9 @@ main.modded, dialog.modded { --tint: var(--modded); }
 .row { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
 .row > .grow { flex: 1; min-width: 0; }
 .stack { display: grid; gap: 12px; justify-items: start; }
+.wide > * { justify-self: stretch; }
+.kind { flex: none; width: 92px; color: var(--modded); }
+ol { margin: 0; padding-left: 20px; }
 
 .profiles { display: flex; flex-wrap: wrap; gap: 8px; }
 .profiles button { display: flex; align-items: center; gap: 8px; border-radius: 99px; padding: 6px 14px; max-width: 260px; }

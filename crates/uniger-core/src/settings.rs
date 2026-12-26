@@ -17,6 +17,8 @@ pub struct Settings {
     pub steam_path: Option<PathBuf>,
     /// Work directly in r2modman's profile folder instead of Uniger's own.
     pub share_r2modman_folder: bool,
+    /// The connected GitHub account, for sharing profiles. Its token is kept elsewhere.
+    pub github: Option<String>,
     pub state: BTreeMap<GameId, GameState>,
 }
 

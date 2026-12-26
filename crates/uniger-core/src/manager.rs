@@ -2,15 +2,18 @@
 
 use crate::Progress;
 use crate::deploy;
-use crate::fsutil::{validate_profile_name, walk_files};
+use crate::fsutil::{now_millis, validate_profile_name, walk_files};
 use crate::games::{GAMES, Game, GameId};
+use crate::gist::{self, Gists, Tokens};
 use crate::launch::{self, Plan};
+use crate::me3;
 use crate::r2modman::{self, InstalledMod, SharedMod, SharedProfile, Version};
 use crate::ror2;
 use crate::saves::{Backup, SavedFile, Saves};
 use crate::settings::Settings;
 use crate::souls::{self, SoulsMod, SoulsProfile};
 use crate::steam;
+use crate::sync::{self, Change, Content, LINK_FILE, Link, Pack, PackMod, Role};
 use crate::thunderstore::{Client, Hit, Index, Sort};
 use anyhow::{Context, Result, bail};
 use serde::Serialize;
@@ -18,6 +21,11 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, RwLock};
+use std::time::Duration;
+
+/// How long a shared profile counts as fresh while the player looks around.
+/// Starting the game always checks again.
+const RECHECK: Duration = Duration::from_secs(5 * 60);
 
 /// Folders Uniger works with. Tests point these at temporary ones.
 #[derive(Debug, Clone)]
@@ -33,10 +41,21 @@ pub struct Folders {
 pub struct Manager {
     folders: Folders,
     client: Client,
+    gists: Gists,
+    /// The last look at each shared profile, by gist.
+    checks: Mutex<BTreeMap<String, Check>>,
     /// Held for the whole of any operation that changes files.
     settings: Mutex<Settings>,
     index: RwLock<Option<Arc<Index>>>,
     is_running: fn(&Game) -> Result<bool>,
+    /// Where me3 is downloaded from. Tests point this at a local server.
+    pub me3_url: String,
+}
+
+#[derive(Clone)]
+struct Check {
+    at: u64,
+    result: Result<Arc<Pack>, String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -45,8 +64,12 @@ pub struct Overview {
     pub games: Vec<GameView>,
     pub steam: Option<PathBuf>,
     pub me3: Option<PathBuf>,
+    /// Whether that is the copy Uniger installed, which only Uniger updates.
+    pub me3_is_own: bool,
     pub r2modman_folder: Option<PathBuf>,
     pub share_r2modman_folder: bool,
+    /// The connected GitHub account.
+    pub github: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -123,22 +146,71 @@ pub struct LaunchResult {
     /// Why a vanilla launch was held back. The player can still go ahead.
     pub concerns: Vec<String>,
     pub notes: Vec<String>,
+    /// Set when the launch was held back because the profile is out of date.
+    pub sync: Option<SyncView>,
+}
+
+/// How a profile compares to the shared one it is linked to.
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SyncView {
+    pub role: Role,
+    pub link: String,
+    pub checked_at: u64,
+    /// Why the shared profile couldn't be read.
+    pub error: Option<String>,
+    /// For the manager: whether there is something to publish.
+    pub unpublished: bool,
+    /// For everyone else: what differs from the shared profile.
+    pub changes: Vec<Change>,
+    /// Settings files that the manager changed.
+    pub settings_files: usize,
+}
+
+impl SyncView {
+    pub fn is_outdated(&self) -> bool {
+        !self.changes.is_empty() || self.settings_files > 0
+    }
+}
+
+/// A profile to follow, shown to the player before they join.
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SyncPreview {
+    pub game: GameId,
+    pub name: String,
+    pub mods: Vec<String>,
+    pub settings_files: usize,
 }
 
 impl Manager {
     pub fn new(folders: Folders) -> Self {
         let client = Client::new(&folders.data.join("cache"));
-        Self::with(folders, client, launch::is_running)
+        Self::with(folders, client, Gists::new(Tokens::System), launch::is_running)
     }
 
-    pub fn with(folders: Folders, client: Client, is_running: fn(&Game) -> Result<bool>) -> Self {
+    pub fn with(
+        folders: Folders,
+        client: Client,
+        gists: Gists,
+        is_running: fn(&Game) -> Result<bool>,
+    ) -> Self {
         // A damaged settings file is kept aside instead of blocking the app.
         let path = folders.data.join("settings.json");
         let settings = Settings::load(&path).unwrap_or_else(|_| {
             let _ = fs::rename(&path, path.with_extension("damaged.json"));
             Settings::default()
         });
-        Self { folders, client, settings: Mutex::new(settings), index: RwLock::new(None), is_running }
+        Self {
+            folders,
+            client,
+            gists,
+            checks: Mutex::default(),
+            settings: Mutex::new(settings),
+            index: RwLock::new(None),
+            is_running,
+            me3_url: me3::DOWNLOAD.into(),
+        }
     }
 
     fn lock(&self) -> MutexGuard<'_, Settings> {
@@ -164,7 +236,9 @@ impl Manager {
     }
 
     fn me3(&self, s: &Settings) -> Option<PathBuf> {
-        s.me3_path.clone().or_else(|| steam::find_me3(&self.folders.local_app_data))
+        // A copy chosen by hand may have been removed since.
+        let chosen = s.me3_path.clone().filter(|p| p.is_file());
+        chosen.or_else(|| me3::find(&self.folders.local_app_data, &self.folders.data))
     }
 
     fn game_folder(&self, s: &Settings, game: GameId) -> Option<PathBuf> {
@@ -243,12 +317,15 @@ impl Manager {
                 })
             })
             .collect::<Result<_>>()?;
+        let me3 = self.me3(&s);
         Ok(Overview {
             games,
             steam: self.steam(&s),
-            me3: self.me3(&s),
+            me3_is_own: me3.as_deref() == Some(&me3::own_exe(&self.folders.data)),
+            me3,
             r2modman_folder: Some(self.r2modman_profiles()).filter(|p| p.is_dir()),
             share_r2modman_folder: s.share_r2modman_folder,
+            github: s.github.clone(),
         })
     }
 
@@ -280,6 +357,15 @@ impl Manager {
         let mut s = self.lock();
         s.me3_path = exe.map(Path::to_path_buf);
         self.store(&s)
+    }
+
+    /// Installs Uniger's own copy of me3, or updates it to the newest release.
+    pub fn install_me3(&self, progress: Progress) -> Result<()> {
+        let _s = self.lock();
+        for game in GAMES.iter().filter(|g| g.souls.is_some()) {
+            self.ensure_closed(game.id)?;
+        }
+        me3::install(&self.me3_url, &self.folders.data, progress).map(|_| ())
     }
 
     pub fn set_steam(&self, folder: Option<&Path>) -> Result<()> {
@@ -353,6 +439,9 @@ impl Manager {
             bail!("This profile is active. Switch to Vanilla or another profile first.");
         }
         let dir = self.profile_dir(&s, game, name)?;
+        if Link::load(&dir).is_ok_and(|l| l.is_some_and(|l| l.role == Role::Manager)) {
+            bail!("You share this profile with others. Stop sharing it first, on its Share page.");
+        }
         fs::remove_dir_all(&dir).with_context(|| format!("removing {}", dir.display()))
     }
 
@@ -415,23 +504,49 @@ impl Manager {
     }
 
     /// Starts the game in its current state. A vanilla launch stops and lists
-    /// its concerns when mods seem to be left in the game folder.
+    /// its concerns when mods seem to be left in the game folder. A launch with
+    /// an outdated shared profile stops and lists what differs.
     pub fn launch(&self, game: GameId, ignore_concerns: bool) -> Result<LaunchResult> {
-        let (plan, notes) = {
+        self.ensure_closed(game)?;
+        let active = self.lock().active(game).map(String::from);
+        let mut sync_note = None;
+        if let Some(profile) = active.filter(|_| !ignore_concerns) {
+            // Not being able to check is never a reason not to play.
+            let failed = |e: &str| Some(format!("Couldn't check whether this profile is up to date. {e}"));
+            match self.sync_status(game, &profile, true) {
+                Ok(Some(view)) if view.is_outdated() => {
+                    return Ok(LaunchResult {
+                        started: false,
+                        concerns: Vec::new(),
+                        notes: Vec::new(),
+                        sync: Some(view),
+                    });
+                }
+                Ok(Some(SyncView { error: Some(error), .. })) => sync_note = failed(&error),
+                Ok(Some(SyncView { unpublished: true, .. })) => {
+                    sync_note =
+                        Some("Your friends don't have your latest changes to this profile yet.".into());
+                }
+                Ok(_) => {}
+                Err(error) => sync_note = failed(&format!("{error:#}")),
+            }
+        }
+        let (plan, mut notes) = {
             let mut s = self.lock();
             self.ensure_closed(game)?;
             let active = s.active(game).map(String::from);
             if active.is_none() && !ignore_concerns {
                 let concerns = self.concerns(&s, game)?;
                 if !concerns.is_empty() {
-                    return Ok(LaunchResult { started: false, concerns, notes: Vec::new() });
+                    return Ok(LaunchResult { started: false, concerns, notes: Vec::new(), sync: None });
                 }
             }
             let plan = self.plan(&s, game)?;
             (plan, self.apply(&mut s, game, active.as_deref())?)
         };
         launch::start(&plan, &self.folders.data.join("logs").join(format!("{}.log", game.slug())))?;
-        Ok(LaunchResult { started: true, concerns: Vec::new(), notes })
+        notes.extend(sync_note);
+        Ok(LaunchResult { started: true, concerns: Vec::new(), notes, sync: None })
     }
 
     fn concerns(&self, s: &Settings, game: GameId) -> Result<Vec<String>> {
@@ -463,7 +578,7 @@ impl Manager {
         let dir = self.profile_dir(s, game, name)?;
         match &info.souls {
             Some(souls) => {
-                let me3 = self.me3(s).context("me3 isn't installed. Uniger needs it to load mods for this game. Get it from me3.help, or choose me3.exe in Settings.")?;
+                let me3 = self.me3(s).context("me3 isn't installed. Uniger needs it to load mods for this game. Install it in Settings.")?;
                 let exe = s.game_paths.contains_key(&game).then(|| folder.join(info.exe));
                 let file = SoulsProfile::load(&dir)?.write_me3(&dir, game)?;
                 Ok(launch::through_me3(&me3, souls, &file, exe.as_deref()))
@@ -652,7 +767,8 @@ impl Manager {
         let source = self.r2modman_profiles().join(name);
         r2modman::read_mods(&source)?;
         self.build_profile(&s, to, |dir| {
-            for rel in walk_files(&source)? {
+            // A copy is a separate profile, so it doesn't follow a shared one.
+            for rel in walk_files(&source)?.into_iter().filter(|f| f != Path::new(LINK_FILE)) {
                 let target = dir.join(&rel);
                 fs::create_dir_all(target.parent().context("file has no folder")?)?;
                 fs::copy(source.join(&rel), target)?;
@@ -685,37 +801,292 @@ impl Manager {
         r2modman::parse_r2z(&r2modman::decode_code(&self.client.fetch_code(code)?)?)
     }
 
-    pub fn describe_shared(&self, shared: &SharedProfile, progress: Progress) -> Result<SharedView> {
-        let mut index = self.need_index(progress)?;
+    /// The mod list, refreshed if it lacks any of these versions, and the mods
+    /// that are missing even then.
+    fn index_for(&self, mods: &[SharedMod], progress: Progress) -> Result<(Arc<Index>, Vec<String>)> {
         let missing = |index: &Index| -> Vec<String> {
-            shared
-                .mods
-                .iter()
+            mods.iter()
                 .filter(|m| index.version(&m.name, m.version).is_none())
                 .map(|m| format!("{} {}", m.name, m.version))
                 .collect()
         };
+        let mut index = self.need_index(progress)?;
         if !missing(&index).is_empty() {
             index = self.refresh_index(progress)?;
         }
+        let gone = missing(&index);
+        Ok((index, gone))
+    }
+
+    pub fn describe_shared(&self, shared: &SharedProfile, progress: Progress) -> Result<SharedView> {
+        let (_, unavailable) = self.index_for(&shared.mods, progress)?;
         Ok(SharedView {
             name: shared.name.clone(),
             mods: shared.mods.clone(),
-            unavailable: missing(&index),
+            unavailable,
             settings_files: shared.configs.len(),
         })
     }
 
     /// Creates a profile from a shared one, leaving out mods that are gone.
     pub fn import_shared(&self, shared: &SharedProfile, name: &str, progress: Progress) -> Result<()> {
-        let index = self.need_index(progress)?;
+        self.import(shared, name, None, progress)
+    }
+
+    fn import(
+        &self,
+        shared: &SharedProfile,
+        name: &str,
+        link: Option<&Link>,
+        progress: Progress,
+    ) -> Result<()> {
+        let (index, _) = self.index_for(&shared.mods, progress)?;
         let s = self.lock();
         let mods: Vec<SharedMod> =
             shared.mods.iter().filter(|m| index.version(&m.name, m.version).is_some()).cloned().collect();
         self.build_profile(&s, name, |dir| {
             r2modman::write_mods(dir, &[])?;
             ror2::install(dir, &mods, &index, &self.client, progress)?;
-            ror2::write_configs(dir, &shared.configs)
+            ror2::write_configs(dir, &shared.configs)?;
+            link.map_or(Ok(()), |link| link.save(dir))
+        })
+    }
+
+    // ---- Keeping profiles the same as a friend's ---------------------------------
+
+    /// Connects the GitHub account that shared profiles are stored under.
+    pub fn connect_github(&self, token: &str) -> Result<()> {
+        let login = self.gists.connect(token)?;
+        let mut s = self.lock();
+        s.github = Some(login);
+        self.store(&s)
+    }
+
+    pub fn disconnect_github(&self) -> Result<()> {
+        self.gists.disconnect()?;
+        let mut s = self.lock();
+        s.github = None;
+        self.store(&s)
+    }
+
+    fn remember(&self, gist: &str, result: Result<Arc<Pack>, String>) -> Check {
+        let check = Check { at: now_millis(), result };
+        self.checks.lock().unwrap_or_else(|e| e.into_inner()).insert(gist.to_string(), check.clone());
+        check
+    }
+
+    /// The shared profile, from memory if it was read recently.
+    fn check(&self, gist: &str, fresh: bool) -> Check {
+        let known = self.checks.lock().unwrap_or_else(|e| e.into_inner()).get(gist).cloned();
+        if let Some(known) = known
+            && !fresh
+            && now_millis().saturating_sub(known.at) < RECHECK.as_millis() as u64
+        {
+            return known;
+        }
+        let pack = self.gists.fetch(gist).and_then(|text| sync::decode(&text));
+        self.remember(gist, pack.map(Arc::new).map_err(|e| format!("{e:#}")))
+    }
+
+    fn linked(&self, s: &Settings, game: GameId, profile: &str) -> Result<(PathBuf, Option<Link>)> {
+        let dir = self.profile_dir(s, game, profile)?;
+        let link = Link::load(&dir)?;
+        Ok((dir, link))
+    }
+
+    /// What publishing this profile would store.
+    fn pack_text(dir: &Path, game: GameId, profile: &str) -> Result<String> {
+        if game.info().souls.is_some() {
+            let mods = SoulsProfile::load(dir)?.mods.into_iter().map(PackMod::from).collect();
+            sync::encode_souls(game, profile, mods)
+        } else {
+            sync::encode_unity(game, profile, &r2modman::export_r2z(dir, profile)?)
+        }
+    }
+
+    /// How a profile compares to the shared one, or `None` if it isn't linked.
+    pub fn sync_status(&self, game: GameId, profile: &str, fresh: bool) -> Result<Option<SyncView>> {
+        // The download happens before taking the lock, so it can't hold up the window.
+        let Some(link) = self.linked(&self.lock(), game, profile)?.1 else { return Ok(None) };
+        let check = self.check(&link.gist, fresh);
+        let s = self.lock();
+        let (dir, Some(link)) = self.linked(&s, game, profile)? else { return Ok(None) };
+        let mut view = SyncView {
+            role: link.role,
+            link: gist::link(&link.gist),
+            checked_at: check.at,
+            error: None,
+            unpublished: false,
+            changes: Vec::new(),
+            settings_files: 0,
+        };
+        let pack = match check.result {
+            Ok(pack) if pack.game == game => pack,
+            Ok(_) => {
+                view.error = Some("The shared profile is now for another game.".into());
+                return Ok(Some(view));
+            }
+            Err(error) => {
+                view.error = Some(error);
+                return Ok(Some(view));
+            }
+        };
+        if link.role == Role::Manager {
+            let mine = sync::decode(&Self::pack_text(&dir, game, profile)?)?;
+            view.unpublished = match (&mine.content, &pack.content) {
+                // The name can change without anyone needing an update.
+                (Content::Unity(a), Content::Unity(b)) => (&a.mods, &a.configs) != (&b.mods, &b.configs),
+                (a, b) => a != b,
+            };
+            return Ok(Some(view));
+        }
+        match &pack.content {
+            Content::Unity(shared) => {
+                let mine = r2modman::read_mods(&dir)?;
+                view.changes = sync::compare_unity(shared, &mine, |name| ror2::is_loader(&dir, name));
+                view.settings_files = sync::changed_settings(shared, &link).len();
+            }
+            Content::Souls(mods) => view.changes = sync::compare_souls(mods, &SoulsProfile::load(&dir)?.mods),
+        }
+        Ok(Some(view))
+    }
+
+    /// Shares a profile for the first time, or publishes its changes, and
+    /// returns the link for friends.
+    pub fn publish(&self, game: GameId, profile: &str) -> Result<String> {
+        // Held throughout, so the profile can't change or be published twice meanwhile.
+        let s = self.lock();
+        let (dir, link) = self.linked(&s, game, profile)?;
+        let text = Self::pack_text(&dir, game, profile)?;
+        let gist = match link {
+            Some(link) if link.role == Role::Member => {
+                bail!("This profile follows someone else's. Stop syncing it before sharing it yourself.")
+            }
+            Some(link) => {
+                self.gists.update(&link.gist, &text)?;
+                link.gist
+            }
+            None => {
+                let gist = self.gists.create(&text)?;
+                Link { gist: gist.clone(), role: Role::Manager, settings: BTreeMap::new() }.save(&dir)?;
+                gist
+            }
+        };
+        self.remember(&gist, Ok(Arc::new(sync::decode(&text)?)));
+        Ok(gist::link(&gist))
+    }
+
+    /// Stops following a shared profile, or stops sharing it, which deletes it
+    /// from GitHub. The profile itself stays as it is.
+    pub fn stop_sync(&self, game: GameId, profile: &str) -> Result<()> {
+        let s = self.lock();
+        let (dir, Some(link)) = self.linked(&s, game, profile)? else { return Ok(()) };
+        if link.role == Role::Manager {
+            self.gists.delete(&link.gist)?;
+        }
+        Link::remove(&dir)
+    }
+
+    pub fn preview_sync(&self, link: &str) -> Result<SyncPreview> {
+        let pack = self.check(&gist::parse_link(link)?, true).result.map_err(anyhow::Error::msg)?;
+        let off = |on: bool| if on { "" } else { " (off)" };
+        let (mods, settings_files) = match &pack.content {
+            Content::Unity(p) => (
+                p.mods.iter().map(|m| format!("{} {}{}", m.name, m.version, off(m.enabled))).collect(),
+                p.configs.len(),
+            ),
+            Content::Souls(mods) => {
+                (mods.iter().map(|m| format!("{}{}", m.name, off(m.enabled))).collect(), 0)
+            }
+        };
+        Ok(SyncPreview { game: pack.game, name: pack.name.clone(), mods, settings_files })
+    }
+
+    /// Creates a profile that follows the one [`Self::preview_sync`] showed.
+    pub fn join_sync(&self, link: &str, name: &str, progress: Progress) -> Result<()> {
+        let gist = gist::parse_link(link)?;
+        let pack = self.check(&gist, false).result.map_err(anyhow::Error::msg)?;
+        let mut link = Link { gist, role: Role::Member, settings: BTreeMap::new() };
+        match &pack.content {
+            Content::Unity(shared) => {
+                link.settings = sync::settings_hashes(shared);
+                self.import(shared, name, Some(&link), progress)
+            }
+            Content::Souls(_) => {
+                self.create_profile(pack.game, name)?;
+                link.save(&self.profile_folder(pack.game, name)?)
+            }
+        }
+    }
+
+    /// Makes a profile match the shared one, as far as that works without
+    /// downloads from Nexus Mods. Returns what the player should know.
+    pub fn update_from_shared(&self, game: GameId, profile: &str, progress: Progress) -> Result<Vec<String>> {
+        let (_, Some(link)) = self.linked(&self.lock(), game, profile)? else {
+            bail!("This profile isn't synced with anyone.");
+        };
+        if link.role == Role::Manager {
+            bail!("You manage this profile, so there is nothing to update it from.");
+        }
+        let pack = self.check(&link.gist, false).result.map_err(anyhow::Error::msg)?;
+        if pack.game != game {
+            bail!("The shared profile is now for another game.");
+        }
+        let shared = match &pack.content {
+            Content::Souls(mods) => {
+                self.edit_souls(game, profile, |p, dir| {
+                    sync::apply_souls(mods, p);
+                    p.save(dir)
+                })?;
+                return Ok(Vec::new());
+            }
+            Content::Unity(shared) => shared,
+        };
+        let (index, gone) = self.index_for(&shared.mods, progress)?;
+        let s = self.lock();
+        self.ensure_closed(game)?;
+        let (dir, Some(mut link)) = self.linked(&s, game, profile)? else {
+            bail!("This profile isn't synced with anyone.");
+        };
+        let mine = r2modman::read_mods(&dir)?;
+        let installed: Vec<SharedMod> = shared
+            .mods
+            .iter()
+            .filter(|w| !mine.iter().any(|m| m.name == w.name && m.version_number == w.version))
+            .filter(|w| index.version(&w.name, w.version).is_some())
+            .cloned()
+            .collect();
+        ror2::install(&dir, &installed, &index, &self.client, progress)?;
+        for have in &mine {
+            match shared.mods.iter().find(|w| w.name == have.name) {
+                None => ror2::uninstall(&dir, &have.name)?,
+                Some(want)
+                    if want.version == have.version_number
+                        && want.enabled != have.enabled
+                        && !ror2::is_loader(&dir, &have.name) =>
+                {
+                    ror2::set_enabled(&dir, &have.name, want.enabled)?
+                }
+                Some(_) => {}
+            }
+        }
+        let mut settings = sync::changed_settings(shared, &link);
+        if !installed.is_empty() {
+            // Installing a mod resets the settings files in its own folder.
+            settings.extend(
+                shared.configs.iter().filter(|(path, _)| !path.starts_with("BepInEx/config")).cloned(),
+            );
+        }
+        ror2::write_configs(&dir, &settings)?;
+        link.settings = sync::settings_hashes(shared);
+        link.save(&dir)?;
+        Ok(if gone.is_empty() {
+            Vec::new()
+        } else {
+            vec![format!(
+                "Not on Thunderstore anymore, so ask the manager to replace them: {}",
+                gone.join(", ")
+            )]
         })
     }
 

@@ -26,6 +26,8 @@ pub struct Game {
 pub struct Souls {
     /// What me3 calls the game.
     pub me3_name: &'static str,
+    /// What Nexus Mods calls the game in its addresses.
+    pub nexus_name: &'static str,
     /// The save folder's name inside %APPDATA%.
     pub save_dir: &'static str,
     pub save_file: &'static str,
@@ -42,6 +44,7 @@ pub static GAMES: [Game; 3] = [
         processes: &["eldenring.exe", "start_protected_game.exe"],
         souls: Some(Souls {
             me3_name: "eldenring",
+            nexus_name: "eldenring",
             save_dir: "EldenRing",
             save_file: "ER0000.sl2",
             has_anti_cheat: true,
@@ -55,6 +58,7 @@ pub static GAMES: [Game; 3] = [
         processes: &["DarkSoulsIII.exe"],
         souls: Some(Souls {
             me3_name: "darksouls3",
+            nexus_name: "darksouls3",
             save_dir: "DarkSoulsIII",
             save_file: "DS30000.sl2",
             has_anti_cheat: false,

@@ -1,4 +1,4 @@
-//! The window. Every command hands over to `uniger_core::manager`.
+//! The window. Commands hand over to `uniger_core`, mostly to its `manager`.
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
@@ -12,8 +12,10 @@ use tauri_plugin_dialog::DialogExt;
 use tauri_plugin_opener::OpenerExt;
 use uniger_core::games::GameId;
 use uniger_core::manager::{
-    Folders, LaunchResult, Manager, Overview, SavesView, SearchResult, SharedView, SoulsView, UnityMod,
+    Folders, LaunchResult, Manager, Overview, SavesView, SearchResult, SharedView, SoulsView, SyncPreview,
+    SyncView, UnityMod,
 };
+use uniger_core::nexus::{self, Nexus, NexusResult, NexusSort};
 use uniger_core::r2modman::{SharedProfile, is_mod_name, parse_r2z};
 use uniger_core::thunderstore::Sort;
 
@@ -72,6 +74,11 @@ fn choose_me3(app: AppHandle, m: State<Manager>) -> Answer<()> {
         Some(exe) => m.set_me3(Some(&exe)).map_err(text),
         None => Ok(()),
     }
+}
+
+#[tauri::command(async)]
+fn install_me3(app: AppHandle, m: State<Manager>) -> Answer<()> {
+    m.install_me3(&progress(&app)).map_err(text)
 }
 
 #[tauri::command(async)]
@@ -182,6 +189,17 @@ fn add_dropped(
     paths: Vec<PathBuf>,
 ) -> Answer<()> {
     add(&app, &m, game, &profile, &paths)
+}
+
+#[tauri::command(async)]
+fn search_nexus(
+    nexus: State<Nexus>,
+    game: GameId,
+    query: String,
+    sort: NexusSort,
+    offset: usize,
+) -> Answer<NexusResult> {
+    nexus.search(game, &query, sort, offset).map_err(text)
 }
 
 #[tauri::command(async)]
@@ -339,6 +357,53 @@ fn import_shared(app: AppHandle, m: State<Manager>, pending: State<Pending>, nam
     m.import_shared(&shared, &name, &progress(&app)).map_err(text)
 }
 
+// ---- Keeping profiles the same as a friend's ----------------------------------------
+
+#[tauri::command(async)]
+fn connect_github(m: State<Manager>, token: String) -> Answer<()> {
+    m.connect_github(&token).map_err(text)
+}
+
+#[tauri::command(async)]
+fn disconnect_github(m: State<Manager>) -> Answer<()> {
+    m.disconnect_github().map_err(text)
+}
+
+#[tauri::command(async)]
+fn sync_status(m: State<Manager>, game: GameId, profile: String, fresh: bool) -> Answer<Option<SyncView>> {
+    m.sync_status(game, &profile, fresh).map_err(text)
+}
+
+#[tauri::command(async)]
+fn publish(m: State<Manager>, game: GameId, profile: String) -> Answer<String> {
+    m.publish(game, &profile).map_err(text)
+}
+
+#[tauri::command(async)]
+fn stop_sync(m: State<Manager>, game: GameId, profile: String) -> Answer<()> {
+    m.stop_sync(game, &profile).map_err(text)
+}
+
+#[tauri::command(async)]
+fn preview_sync(m: State<Manager>, link: String) -> Answer<SyncPreview> {
+    m.preview_sync(&link).map_err(text)
+}
+
+#[tauri::command(async)]
+fn join_sync(app: AppHandle, m: State<Manager>, link: String, name: String) -> Answer<()> {
+    m.join_sync(&link, &name, &progress(&app)).map_err(text)
+}
+
+#[tauri::command(async)]
+fn update_from_shared(
+    app: AppHandle,
+    m: State<Manager>,
+    game: GameId,
+    profile: String,
+) -> Answer<Vec<String>> {
+    m.update_from_shared(game, &profile, &progress(&app)).map_err(text)
+}
+
 // ---- Links ------------------------------------------------------------------------
 
 /// The window can only open these sites, never an address it makes up.
@@ -346,8 +411,8 @@ fn import_shared(app: AppHandle, m: State<Manager>, pending: State<Pending>, nam
 fn open_link(app: AppHandle, target: String) -> Answer<()> {
     let url = match target.as_str() {
         "me3" => "https://me3.help/".to_string(),
-        "elden-ring" => "https://www.nexusmods.com/eldenring/mods/".to_string(),
-        "dark-souls3" => "https://www.nexusmods.com/darksouls3/mods/".to_string(),
+        // Opens GitHub's form with everything filled in. The token can only change gists.
+        "github-token" => "https://github.com/settings/personal-access-tokens/new?name=Uniger&description=Shares+mod+profiles+with+friends&expires_in=366&gists=write".to_string(),
         name if is_mod_name(name) => {
             let (owner, short) = name.rsplit_once('-').ok_or("unknown link")?;
             format!("https://thunderstore.io/c/riskofrain2/p/{owner}/{short}/")
@@ -355,6 +420,16 @@ fn open_link(app: AppHandle, target: String) -> Answer<()> {
         _ => return Err("unknown link".into()),
     };
     app.opener().open_url(url, None::<&str>).map_err(text)
+}
+
+#[tauri::command(async)]
+fn open_nexus_mod(app: AppHandle, game: GameId, id: u64) -> Answer<()> {
+    app.opener().open_url(nexus::mod_page(game, id).map_err(text)?, None::<&str>).map_err(text)
+}
+
+#[tauri::command(async)]
+fn open_nexus_search(app: AppHandle, game: GameId, query: String) -> Answer<()> {
+    app.opener().open_url(nexus::search_page(game, &query).map_err(text)?, None::<&str>).map_err(text)
 }
 
 fn folders(app: &AppHandle) -> tauri::Result<Folders> {
@@ -389,6 +464,7 @@ fn main() {
         .plugin(tauri_plugin_updater::Builder::new().build())
         .manage(updates::Updates::default())
         .manage(Pending::default())
+        .manage(Nexus::default())
         .setup(|app| {
             app.manage(Manager::new(folders(app.handle())?));
             Ok(())
@@ -399,6 +475,7 @@ fn main() {
             overview,
             choose_game_folder,
             choose_me3,
+            install_me3,
             choose_steam,
             detect_again,
             share_r2modman_folder,
@@ -412,6 +489,7 @@ fn main() {
             choose_mod_files,
             choose_mod_folder,
             add_dropped,
+            search_nexus,
             remove_mod,
             toggle_mod,
             toggle_part,
@@ -433,7 +511,17 @@ fn main() {
             open_code,
             open_shared_file,
             import_shared,
+            connect_github,
+            disconnect_github,
+            sync_status,
+            publish,
+            stop_sync,
+            preview_sync,
+            join_sync,
+            update_from_shared,
             open_link,
+            open_nexus_mod,
+            open_nexus_search,
         ])
         .build(tauri::generate_context!())
         .expect("the window could not be opened")

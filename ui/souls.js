@@ -1,6 +1,6 @@
 // Pages for Elden Ring and Dark Souls III.
 
-import { action, call } from "./app.js";
+import { action, call, show } from "./app.js";
 import { ask, h, notify } from "./dom.js";
 
 export async function soulsMods(game, profile) {
@@ -11,10 +11,10 @@ export async function soulsMods(game, profile) {
   const add = h("div", { class: "row" },
     h("button", { onclick: action("choose_mod_files", at) }, "Add files"),
     h("button", { onclick: action("choose_mod_folder", at) }, "Add a folder"),
-    h("button", { class: "plain", onclick: action("open_link", { target: game.id }) }, "Browse Nexus Mods"));
+    h("button", { class: "plain", onclick: () => show({ tab: "Find mods" }) }, "Find mods on Nexus"));
   if (mods.length === 0) {
     return h("div", { class: "empty" },
-      h("p", {}, "Download a mod from Nexus Mods, then add the .zip, .7z or .dll here. You can also drop files on this window."),
+      h("p", {}, "Find a mod on Nexus Mods and download it there, then add the .zip, .7z or .dll here. You can also drop files on this window."),
       add);
   }
   const clashes = Object.entries(conflicts);
@@ -53,6 +53,67 @@ async function removeMod(at, mod) {
   if (await ask({ title: `Remove "${mod.name}"?`, body: [h("p", {}, "This deletes the profile's copy of the mod.")], confirm: "Remove", modded: true })) {
     await action("remove_mod", { ...at, id: mod.id })();
   }
+}
+
+const wanted = { query: "", sort: "downloads" };
+
+/// Searches Nexus Mods. Results open in the browser, where the player downloads them.
+export function findMods(game) {
+  const list = h("ul", { class: "list" });
+  const count = h("p", { class: "quiet", role: "status" }, "Searching Nexus Mods.");
+  const more = h("button", { hidden: true, onclick: () => load(false) }, "Show more");
+  let shown = 0;
+  let turn = 0;
+
+  async function load(reset) {
+    const mine = ++turn;
+    if (reset) shown = 0;
+    more.disabled = true;
+    const result = await call("search_nexus", { game: game.id, ...wanted, offset: shown });
+    // A newer search may have started while this one was loading.
+    if (mine !== turn) return;
+    more.disabled = false;
+    if (reset) list.replaceChildren();
+    if (!result) {
+      more.hidden = reset;
+      count.textContent = "The search didn't work. You can still search on the Nexus Mods site.";
+      return;
+    }
+    const { mods, total } = result.value;
+    shown += mods.length;
+    list.append(...mods.map((mod) => nexusRow(game, mod)));
+    count.textContent = total === 0
+      ? "No mods have that in their name."
+      : `${total.toLocaleString()} ${total === 1 ? "mod" : "mods"}, without adult content.`;
+    more.hidden = mods.length === 0 || shown >= total;
+  }
+
+  let wait;
+  const controls = h("div", { class: "row" },
+    h("input", { class: "grow", type: "search", placeholder: "Search Nexus Mods by name", ariaLabel: "Search Nexus Mods by name", value: wanted.query,
+      oninput: (e) => { wanted.query = e.target.value; clearTimeout(wait); wait = setTimeout(() => load(true), 400); } }),
+    h("select", { ariaLabel: "Sort by", onchange: (e) => { wanted.sort = e.target.value; clearTimeout(wait); load(true); } },
+      [["downloads", "Most downloaded"], ["endorsements", "Most endorsed"], ["updated", "Recently updated"]].map(([value, label]) =>
+        h("option", { value, selected: value === wanted.sort }, label))),
+    h("button", { onclick: () => call("open_nexus_search", { game: game.id, query: wanted.query }) }, "Search on the site"));
+  load(true);
+  return [
+    controls,
+    h("p", { class: "quiet" }, "Download mods on their Nexus page, then add the file in the Mods tab."),
+    count, list, more,
+  ];
+}
+
+function nexusRow(game, mod) {
+  const by = [mod.version, mod.author && `by ${mod.author}`].filter(Boolean).join(" ");
+  return h("li", {},
+    h("img", { src: mod.thumbnailUrl || undefined, alt: "", loading: "lazy" }),
+    h("div", { class: "grow" },
+      h("span", { class: "name" }, mod.name, h("span", { class: "quiet num" }, `  ${by}`)),
+      h("span", { class: "quiet one", title: mod.summary }, mod.summary),
+      h("span", { class: "quiet num" }, `${mod.downloads.toLocaleString()} downloads, ${mod.endorsements.toLocaleString()} endorsements`,
+        mod.updatedAt && `, updated ${new Date(mod.updatedAt).toLocaleDateString(undefined, { dateStyle: "medium" })}`)),
+    h("button", { ariaLabel: `Open ${mod.name} on Nexus Mods`, onclick: () => call("open_nexus_mod", { game: game.id, id: mod.id }) }, "Open page"));
 }
 
 export async function soulsSaves(game) {

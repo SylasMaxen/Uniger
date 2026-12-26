@@ -1,5 +1,6 @@
 import { ask, h, notify } from "./dom.js";
-import { soulsMods, soulsSaves } from "./souls.js";
+import { findMods, soulsMods, soulsSaves } from "./souls.js";
+import { follow, heldBack, syncBanner, syncSection } from "./sync.js";
 import { getMods, sharing, unityMods } from "./unity.js";
 import { updateButton, updateSettings, watchForUpdates } from "./updates.js";
 
@@ -94,25 +95,60 @@ function drawRail() {
   document.getElementById("rail").replaceChildren(
     h("strong", {}, "Uniger"),
     ...overview.games.map((g) =>
-      h("button", { ariaCurrent: String(view.page === g.id), onclick: () => show({ page: g.id, profile: undefined, tab: "Mods" }) },
+      h("button", { ariaCurrent: String(view.page === g.id), onclick: () => open(g) },
         g.name,
         h("small", { class: g.active ? "modded" : "" }, g.path ? g.active ?? "Vanilla" : "Not found"))),
     h("div", { class: "last" }, updateButton()),
     h("button", { ariaCurrent: String(view.page === "settings"), onclick: () => show({ page: "settings" }) }, "Settings"));
 }
 
+/// Goes to a game, and offers me3 the first time if the game needs it.
+async function open(game) {
+  await show({ page: game.id, profile: undefined, tab: "Mods" });
+  if (needsMe3(game) && !declinedMe3) await offerMe3(game);
+}
+
+// ---- me3 ----------------------------------------------------------------------
+
+/// Whether the player said no since Uniger started. Only Play asks again.
+let declinedMe3 = false;
+
+const needsMe3 = (game) => game.isSouls && !overview.me3;
+
+const installMe3 = action("install_me3", {}, () => notify("me3 is installed."));
+
+/// Offers to install me3. Resolves to whether it's there afterwards.
+async function offerMe3(game) {
+  const go = await ask({
+    title: "Install me3?",
+    body: [
+      h("p", {}, `${game.name} needs me3, a free mod loader, to start with mods. Uniger can download it from me3's GitHub page and set it up for you.`),
+      h("p", { class: "quiet" }, "Vanilla works without it."),
+    ],
+    confirm: "Install me3",
+    modded: true,
+  });
+  declinedMe3 = !go;
+  if (go) await installMe3();
+  return Boolean(overview.me3);
+}
+
 // ---- A game ------------------------------------------------------------------
 
 async function gamePage(game) {
   const profile = view.profile;
-  const tabs = game.isSouls ? (profile === null ? ["Saves"] : ["Mods", "Saves"]) : profile === null ? [] : ["Mods", "Get mods", "Share"];
+  const tabs = game.isSouls ? (profile === null ? ["Saves"] : ["Mods", "Find mods", "Saves", "Share"]) : profile === null ? [] : ["Mods", "Get mods", "Share"];
   const tab = tabs.includes(view.tab) ? view.tab : tabs[0];
   const pages = {
     Mods: game.isSouls ? soulsMods : unityMods,
+    "Find mods": findMods,
     Saves: soulsSaves,
     "Get mods": getMods,
-    Share: sharing,
+    Share: async () => [syncSection(game, profile, status, overview.github), !game.isSouls && (await sharing(game, profile))],
   };
+  const status = profile === null
+    ? Promise.resolve(null)
+    : call("sync_status", { game: game.id, profile, fresh: false }).then((result) => result?.value);
   return [
     h("div", { class: "row" },
       h("h1", { class: "grow" }, game.name),
@@ -124,8 +160,12 @@ async function gamePage(game) {
     !game.path && h("div", { class: "note stack" },
       h("p", {}, `${game.name} wasn't found on this PC. If it's installed, choose its folder.`),
       h("button", { onclick: action("choose_game_folder", { game: game.id }) }, "Choose folder")),
+    needsMe3(game) && h("div", { class: "note stack" },
+      h("p", {}, `me3 isn't installed. ${game.name} needs it to start with mods.`),
+      h("button", { onclick: installMe3 }, "Install me3")),
     profilePicker(game),
     statePanel(game, profile),
+    profile !== null && syncBanner(game, profile, status),
     tabs.length > 0 && h("div", { class: "tabs", role: "tablist" },
       tabs.map((name) => h("button", { role: "tab", ariaSelected: String(name === tab), onclick: () => show({ tab: name }) }, name))),
     tabs.length > 0 ? await pages[tab](game, profile)
@@ -143,7 +183,8 @@ function profilePicker(game) {
   return h("div", { class: "profiles" },
     chip(null, "Vanilla"),
     game.profiles.map((name) => chip(name, name)),
-    h("button", { class: "plain", onclick: () => create(game) }, "+ New profile"));
+    h("button", { class: "plain", onclick: () => create(game) }, "+ New profile"),
+    h("button", { class: "plain", onclick: follow }, "Follow a friend's"));
 }
 
 /// The three things a switch changes, for the profile being looked at.
@@ -172,11 +213,17 @@ function statePanel(game, profile) {
 }
 
 async function play(game, ignoreConcerns = false) {
+  if (game.active !== null && needsMe3(game) && !(await offerMe3(game))) return;
   const result = await call("launch", { game: game.id, ignoreConcerns });
   if (!result) return;
-  const { started, concerns, notes } = result.value;
+  const { started, concerns, notes, sync } = result.value;
   notes.forEach((n) => notify(n));
   if (started) return notify(`Starting ${game.name}.`);
+  if (sync) {
+    const next = await heldBack(game, game.active, sync);
+    if (next) await play(game, next === "anyway");
+    return;
+  }
   const go = await ask({
     title: "Mods may still be active",
     body: [
@@ -227,16 +274,18 @@ function settingsPage() {
     h("li", {},
       h("div", { class: "grow" }, h("span", { class: "name" }, name), h("span", { class: path ? "quiet" : "bad" }, path ?? missing)),
       h("button", { onclick: action(command, args) }, "Choose"));
-  const { games, me3, steam, r2modmanFolder, shareR2modmanFolder } = overview;
+  const { games, me3, me3IsOwn, steam, r2modmanFolder, shareR2modmanFolder } = overview;
   return [
     h("h1", {}, "Settings"),
     h("ul", { class: "list" },
       place("Steam", steam, "choose_steam", {}, "Not found"),
       games.map((g) => place(g.name, g.path, "choose_game_folder", { game: g.id }, "Not found")),
-      place("me3", me3, "choose_me3", {}, "Not installed. Elden Ring and Dark Souls III mods need it.")),
+      place("me3", me3, "choose_me3", {}, "Not installed. Elden Ring and Dark Souls III need it for mods.")),
     h("div", { class: "row" },
       h("button", { onclick: action("detect_again", {}) }, "Find everything again"),
-      !me3 && h("button", { onclick: action("open_link", { target: "me3" }) }, "Get me3")),
+      !me3 && h("button", { onclick: installMe3 }, "Install me3"),
+      me3IsOwn && h("button", { onclick: action("install_me3", {}, () => notify("me3 is up to date.")) }, "Update me3"),
+      h("button", { class: "plain", onclick: () => call("open_link", { target: "me3" }) }, "About me3")),
     h("section", { class: "stack" },
       h("h2", {}, "r2modman"),
       h("label", { class: "row" },

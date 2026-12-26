@@ -7,7 +7,7 @@
     "withGlobalTauri": true,
     "windows": [{ "title": "Uniger", "width": 1120, "height": 760, "minWidth": 860, "minHeight": 560 }],
     "security": {
-      "csp": "default-src 'self'; img-src 'self' https://thunderstore.io https://*.thunderstore.io; connect-src ipc: http://ipc.localhost"
+      "csp": "default-src 'self'; img-src 'self' https://thunderstore.io https://*.thunderstore.io https://*.nexusmods.com https://*.nexus-cdn.com; connect-src ipc: http://ipc.localhost"
     }
   },
   "bundle": {
