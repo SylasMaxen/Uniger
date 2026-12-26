@@ -9,6 +9,7 @@ pub mod fsutil;
 pub mod games;
 pub mod launch;
 pub mod manager;
+pub mod nexus;
 pub mod r2modman;
 pub mod ror2;
 pub mod saves;

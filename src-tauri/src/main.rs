@@ -1,4 +1,4 @@
-//! The window. Every command hands over to `uniger_core::manager`.
+//! The window. Commands hand over to `uniger_core`, mostly to its `manager`.
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
@@ -12,6 +12,7 @@ use uniger_core::games::GameId;
 use uniger_core::manager::{
     Folders, LaunchResult, Manager, Overview, SavesView, SearchResult, SharedView, SoulsView, UnityMod,
 };
+use uniger_core::nexus::{self, Nexus, NexusResult, NexusSort};
 use uniger_core::r2modman::{SharedProfile, is_mod_name, parse_r2z};
 use uniger_core::thunderstore::Sort;
 
@@ -183,6 +184,17 @@ fn add_dropped(
 }
 
 #[tauri::command(async)]
+fn search_nexus(
+    nexus: State<Nexus>,
+    game: GameId,
+    query: String,
+    sort: NexusSort,
+    offset: usize,
+) -> Answer<NexusResult> {
+    nexus.search(game, &query, sort, offset).map_err(text)
+}
+
+#[tauri::command(async)]
 fn remove_mod(m: State<Manager>, game: GameId, profile: String, id: String) -> Answer<()> {
     m.edit_souls(game, &profile, |p, dir| p.remove_mod(dir, &id)).map_err(text)
 }
@@ -344,8 +356,6 @@ fn import_shared(app: AppHandle, m: State<Manager>, pending: State<Pending>, nam
 fn open_link(app: AppHandle, target: String) -> Answer<()> {
     let url = match target.as_str() {
         "me3" => "https://me3.help/".to_string(),
-        "elden-ring" => "https://www.nexusmods.com/eldenring/mods/".to_string(),
-        "dark-souls3" => "https://www.nexusmods.com/darksouls3/mods/".to_string(),
         name if is_mod_name(name) => {
             let (owner, short) = name.rsplit_once('-').ok_or("unknown link")?;
             format!("https://thunderstore.io/c/riskofrain2/p/{owner}/{short}/")
@@ -353,6 +363,16 @@ fn open_link(app: AppHandle, target: String) -> Answer<()> {
         _ => return Err("unknown link".into()),
     };
     app.opener().open_url(url, None::<&str>).map_err(text)
+}
+
+#[tauri::command(async)]
+fn open_nexus_mod(app: AppHandle, game: GameId, id: u64) -> Answer<()> {
+    app.opener().open_url(nexus::mod_page(game, id).map_err(text)?, None::<&str>).map_err(text)
+}
+
+#[tauri::command(async)]
+fn open_nexus_search(app: AppHandle, game: GameId, query: String) -> Answer<()> {
+    app.opener().open_url(nexus::search_page(game, &query).map_err(text)?, None::<&str>).map_err(text)
 }
 
 fn folders(app: &AppHandle) -> tauri::Result<Folders> {
@@ -385,6 +405,7 @@ fn main() {
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
         .manage(Pending::default())
+        .manage(Nexus::default())
         .setup(|app| {
             app.manage(Manager::new(folders(app.handle())?));
             Ok(())
@@ -406,6 +427,7 @@ fn main() {
             choose_mod_files,
             choose_mod_folder,
             add_dropped,
+            search_nexus,
             remove_mod,
             toggle_mod,
             toggle_part,
@@ -428,6 +450,8 @@ fn main() {
             open_shared_file,
             import_shared,
             open_link,
+            open_nexus_mod,
+            open_nexus_search,
         ])
         .run(tauri::generate_context!())
         .expect("the window could not be opened");
