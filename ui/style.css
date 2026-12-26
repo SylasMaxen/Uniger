@@ -39,6 +39,7 @@ input[type=checkbox] { accent-color: var(--tint); width: 16px; height: 16px; mar
 #rail small { color: var(--vanilla); }
 #rail small.modded { color: var(--modded); }
 #rail .last { margin-top: auto; }
+#rail .update { border-color: var(--vanilla); width: 100%; }
 
 main { overflow: auto; padding: 24px 28px 80px; display: flex; flex-direction: column; gap: 20px; }
 main.modded, dialog.modded { --tint: var(--modded); }

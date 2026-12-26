@@ -33,7 +33,9 @@ Mods are programs. Uniger can't tell whether one is malicious.
 ## Using it
 
 1. Install [me3](https://me3.help/) if you want to mod Elden Ring or Dark Souls III.
-2. Open the latest successful run under **Actions**, then download `uniger-windows-installer`. It isn't signed, so Windows will warn about it.
+2. Download and run [uniger-setup.exe](https://github.com/SylasMaxen/uniger/releases/latest/download/uniger-setup.exe). It has no Windows code signature, so Windows will warn about it.
+
+After that Uniger updates itself. It downloads new versions in the background and installs them when you restart or close it.
 
 Not supported yet: RAR archives (extract them first), the Epic version of Risk of Rain 2, and sharing Elden Ring or Dark Souls III profiles.
 
@@ -47,4 +49,10 @@ cargo test                               # logic, works on any system
 npx @tauri-apps/cli@2 build              # Windows installer
 ```
 
-A debug build uses made-up folders if `UNIGER_TEST_ROOT` is set.
+A debug build uses made-up folders if `UNIGER_TEST_ROOT` is set, and only looks for updates if `UNIGER_TEST_UPDATES` holds the address of a `latest.json`.
+
+### Releases
+
+Every push to `main` is released as version `0.1.<build number>`, and installed copies update to it. Pushes to other branches only build.
+
+Updates are signed with the `TAURI_SIGNING_PRIVATE_KEY` repository secret, and Uniger refuses any that aren't. Keep a copy of that key: without it, installed copies can't be updated any more. Until the secret is set, `main` builds without releasing.

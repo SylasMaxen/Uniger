@@ -2,10 +2,12 @@
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod updates;
+
 use serde::Serialize;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
-use tauri::{AppHandle, Emitter, Manager as _, State};
+use tauri::{AppHandle, Emitter, Manager as _, RunEvent, State};
 use tauri_plugin_dialog::DialogExt;
 use tauri_plugin_opener::OpenerExt;
 use uniger_core::games::GameId;
@@ -384,12 +386,16 @@ fn main() {
         }))
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
+        .plugin(tauri_plugin_updater::Builder::new().build())
+        .manage(updates::Updates::default())
         .manage(Pending::default())
         .setup(|app| {
             app.manage(Manager::new(folders(app.handle())?));
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
+            updates::check_for_update,
+            updates::restart_to_update,
             overview,
             choose_game_folder,
             choose_me3,
@@ -429,6 +435,11 @@ fn main() {
             import_shared,
             open_link,
         ])
-        .run(tauri::generate_context!())
-        .expect("the window could not be opened");
+        .build(tauri::generate_context!())
+        .expect("the window could not be opened")
+        .run(|app, event| {
+            if let RunEvent::Exit = event {
+                updates::install_on_exit(&app.state::<updates::Updates>());
+            }
+        });
 }

@@ -1,6 +1,7 @@
 import { ask, h, notify } from "./dom.js";
 import { soulsMods, soulsSaves } from "./souls.js";
 import { getMods, sharing, unityMods } from "./unity.js";
+import { updateButton, updateSettings, watchForUpdates } from "./updates.js";
 
 const { invoke } = window.__TAURI__.core;
 const { listen } = window.__TAURI__.event;
@@ -10,6 +11,7 @@ const { listen } = window.__TAURI__.event;
 export const view = { page: "elden-ring", profile: undefined, tab: "Mods" };
 let overview;
 let working = 0;
+export const isWorking = () => working > 0;
 
 /// Calls the app. Failures are shown to the player and return undefined.
 export async function call(command, args = {}) {
@@ -95,7 +97,8 @@ function drawRail() {
       h("button", { ariaCurrent: String(view.page === g.id), onclick: () => show({ page: g.id, profile: undefined, tab: "Mods" }) },
         g.name,
         h("small", { class: g.active ? "modded" : "" }, g.path ? g.active ?? "Vanilla" : "Not found"))),
-    h("button", { class: "last", ariaCurrent: String(view.page === "settings"), onclick: () => show({ page: "settings" }) }, "Settings"));
+    h("div", { class: "last" }, updateButton()),
+    h("button", { ariaCurrent: String(view.page === "settings"), onclick: () => show({ page: "settings" }) }, "Settings"));
 }
 
 // ---- A game ------------------------------------------------------------------
@@ -245,6 +248,7 @@ function settingsPage() {
       h("p", { class: "quiet" }, r2modmanFolder || shareR2modmanFolder
         ? "Both programs then show the same profiles. Close r2modman while you change mods here, so they don't overwrite each other."
         : "r2modman has no Risk of Rain 2 profiles on this PC.")),
+    updateSettings(draw),
   ];
 }
 
@@ -263,4 +267,8 @@ listen("tauri://drag-drop", ({ payload }) => {
   if (canDrop()) action("add_dropped", { game: view.page, profile: view.profile, paths: payload.paths })();
 });
 
-refresh();
+refresh().then(() => watchForUpdates(() => {
+  // Leave the page alone if something is being typed or chosen on it.
+  drawRail();
+  if (view.page === "settings") draw();
+}));
