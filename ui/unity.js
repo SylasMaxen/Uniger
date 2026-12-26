@@ -107,7 +107,7 @@ export async function sharing(game, profile) {
   const pick = h("select", { ariaLabel: "r2modman profile" }, theirs.map((name) => h("option", {}, name)));
   return [
     h("section", { class: "stack" },
-      h("h2", {}, `Share "${profile}"`),
+      h("h2", {}, "Share a one-time copy"),
       h("p", { class: "quiet" }, "Works in Uniger and r2modman. It contains the mod list and settings files, not the mods. A code is stored on Thunderstore, and anyone who has it can open it."),
       h("div", { class: "row" },
         h("button", { onclick: action("export_code", { profile }, showCode) }, "Create a code"),

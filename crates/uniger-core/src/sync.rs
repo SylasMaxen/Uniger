@@ -239,12 +239,14 @@ fn same_files(want: &PackMod, have: &SoulsMod) -> Option<bool> {
     hashes.or_else(|| Some(want.nexus.as_ref()?.version == have.nexus.as_ref()?.version))
 }
 
+type Rule<'a> = &'a dyn Fn(&PackMod, &SoulsMod) -> bool;
+
 /// Finds the player's copy of each shared mod: first by content, then by
 /// Nexus page and name, then by either alone.
 fn pair(shared: &[PackMod], mine: &[SoulsMod]) -> Vec<Option<usize>> {
     let page = |w: &PackMod, h: &SoulsMod| matches!((&w.nexus, &h.nexus), (Some(a), Some(b)) if a.mod_id == b.mod_id);
     let named = |w: &PackMod, h: &SoulsMod| w.name.to_lowercase() == h.name.to_lowercase();
-    let rules: [&dyn Fn(&PackMod, &SoulsMod) -> bool; 4] = [
+    let rules: [Rule; 4] = [
         &|w, h| w.content_sha256.is_some() && w.content_sha256 == h.content_sha256,
         &|w, h| page(w, h) && named(w, h),
         &page,
@@ -308,7 +310,11 @@ pub fn compare_souls(shared: &[PackMod], mine: &[SoulsMod]) -> Vec<Change> {
     }
     for (j, have) in mine.iter().enumerate() {
         if have.enabled && !pairs.contains(&Some(j)) {
-            out.push(Change::new(Kind::Removed, &have.name, "Not in the shared profile"));
+            out.push(Change::new(
+                Kind::Removed,
+                &have.name,
+                "Not in the shared profile, so it gets turned off",
+            ));
         }
     }
     let order: Vec<usize> = pairs.iter().flatten().copied().collect();

@@ -34,12 +34,26 @@ Mods are programs. Uniger can't tell whether one is malicious.
 
 Elden Ring and Dark Souls III profiles have a **Find mods** tab that searches Nexus Mods by name. It opens the mod's page in your browser. Uniger doesn't download from Nexus, so add the downloaded file in the **Mods** tab.
 
+## Playing with friends
+
+One person manages a profile, and the others follow it.
+
+- **Manager:** connect GitHub on the profile's **Share** tab, share the profile and send friends the link. After changing it, press **Publish changes**.
+- **Everyone else:** press **Follow a friend's** and paste the link. No account is needed.
+
+Uniger compares the profiles when you open one and before every start. If yours is out of date it says so, and you can still play.
+
+- **Risk of Rain 2:** Uniger installs, updates and removes mods to match. It also replaces settings files that the manager changed; your changes to other files stay.
+- **Elden Ring and Dark Souls III:** Uniger lists the new and outdated mods and opens their Nexus pages, because it can't download from there. It sets the load order and options itself, and turns off mods that aren't shared.
+
+The shared profile is a secret GitHub Gist: only the manager can change it, but anyone with the link can read it. It holds the mod list and, for Risk of Rain 2, the settings files. The manager's GitHub token can only change gists and is kept in Windows Credential Manager.
+
 ## Using it
 
 1. Install [me3](https://me3.help/) if you want to mod Elden Ring or Dark Souls III.
 2. Open the latest successful run under **Actions**, then download `uniger-windows-installer`. It isn't signed, so Windows will warn about it.
 
-Not supported yet: RAR archives (extract them first), the Epic version of Risk of Rain 2, and sharing Elden Ring or Dark Souls III profiles.
+Not supported yet: RAR archives (extract them first) and the Epic version of Risk of Rain 2.
 
 ## Working on it
 

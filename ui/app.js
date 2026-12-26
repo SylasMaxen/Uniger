@@ -1,5 +1,6 @@
 import { ask, h, notify } from "./dom.js";
 import { findMods, soulsMods, soulsSaves } from "./souls.js";
+import { follow, heldBack, syncBanner, syncSection } from "./sync.js";
 import { getMods, sharing, unityMods } from "./unity.js";
 
 const { invoke } = window.__TAURI__.core;
@@ -102,15 +103,18 @@ function drawRail() {
 
 async function gamePage(game) {
   const profile = view.profile;
-  const tabs = game.isSouls ? (profile === null ? ["Saves"] : ["Mods", "Find mods", "Saves"]) : profile === null ? [] : ["Mods", "Get mods", "Share"];
+  const tabs = game.isSouls ? (profile === null ? ["Saves"] : ["Mods", "Find mods", "Saves", "Share"]) : profile === null ? [] : ["Mods", "Get mods", "Share"];
   const tab = tabs.includes(view.tab) ? view.tab : tabs[0];
   const pages = {
     Mods: game.isSouls ? soulsMods : unityMods,
     "Find mods": findMods,
     Saves: soulsSaves,
     "Get mods": getMods,
-    Share: sharing,
+    Share: async () => [syncSection(game, profile, status, overview.github), !game.isSouls && (await sharing(game, profile))],
   };
+  const status = profile === null
+    ? Promise.resolve(null)
+    : call("sync_status", { game: game.id, profile, fresh: false }).then((result) => result?.value);
   return [
     h("div", { class: "row" },
       h("h1", { class: "grow" }, game.name),
@@ -124,6 +128,7 @@ async function gamePage(game) {
       h("button", { onclick: action("choose_game_folder", { game: game.id }) }, "Choose folder")),
     profilePicker(game),
     statePanel(game, profile),
+    profile !== null && syncBanner(game, profile, status),
     tabs.length > 0 && h("div", { class: "tabs", role: "tablist" },
       tabs.map((name) => h("button", { role: "tab", ariaSelected: String(name === tab), onclick: () => show({ tab: name }) }, name))),
     tabs.length > 0 ? await pages[tab](game, profile)
@@ -141,7 +146,8 @@ function profilePicker(game) {
   return h("div", { class: "profiles" },
     chip(null, "Vanilla"),
     game.profiles.map((name) => chip(name, name)),
-    h("button", { class: "plain", onclick: () => create(game) }, "+ New profile"));
+    h("button", { class: "plain", onclick: () => create(game) }, "+ New profile"),
+    h("button", { class: "plain", onclick: follow }, "Follow a friend's"));
 }
 
 /// The three things a switch changes, for the profile being looked at.
@@ -172,9 +178,14 @@ function statePanel(game, profile) {
 async function play(game, ignoreConcerns = false) {
   const result = await call("launch", { game: game.id, ignoreConcerns });
   if (!result) return;
-  const { started, concerns, notes } = result.value;
+  const { started, concerns, notes, sync } = result.value;
   notes.forEach((n) => notify(n));
   if (started) return notify(`Starting ${game.name}.`);
+  if (sync) {
+    const next = await heldBack(game, game.active, sync);
+    if (next) await play(game, next === "anyway");
+    return;
+  }
   const go = await ask({
     title: "Mods may still be active",
     body: [

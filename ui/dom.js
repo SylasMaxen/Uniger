@@ -16,8 +16,9 @@ export function h(tag, props = {}, ...children) {
 
 const dialog = () => document.getElementById("dialog");
 
-/// Shows a dialog and resolves to the typed text, `true`, or `null` if cancelled.
-export function ask({ title, body = [], input, confirm, modded = false }) {
+/// Shows a dialog and resolves to the typed text, `true`, "other" for
+/// the second choice, or `null` if cancelled.
+export function ask({ title, body = [], input, other, confirm, modded = false }) {
   const field = input && h("input", { type: "text", value: input.value ?? "", ariaLabel: input.label, required: true, maxLength: input.max ?? 60, spellcheck: false });
   const box = dialog();
   box.className = modded ? "modded" : "";
@@ -29,6 +30,7 @@ export function ask({ title, body = [], input, confirm, modded = false }) {
       field && h("label", { class: "stack" }, input.label, field),
       h("div", { class: "row" },
         h("button", { type: "button", onclick: () => box.close() }, "Cancel"),
+        other && h("button", { type: "button", onclick: () => { answer = "other"; box.close(); } }, other),
         h("button", { class: "main", type: "submit" }, confirm)));
     box.replaceChildren(form);
     box.onclose = () => resolve(answer);

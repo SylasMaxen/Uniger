@@ -10,7 +10,8 @@ use tauri_plugin_dialog::DialogExt;
 use tauri_plugin_opener::OpenerExt;
 use uniger_core::games::GameId;
 use uniger_core::manager::{
-    Folders, LaunchResult, Manager, Overview, SavesView, SearchResult, SharedView, SoulsView, UnityMod,
+    Folders, LaunchResult, Manager, Overview, SavesView, SearchResult, SharedView, SoulsView, SyncPreview,
+    SyncView, UnityMod,
 };
 use uniger_core::nexus::{self, Nexus, NexusResult, NexusSort};
 use uniger_core::r2modman::{SharedProfile, is_mod_name, parse_r2z};
@@ -349,6 +350,53 @@ fn import_shared(app: AppHandle, m: State<Manager>, pending: State<Pending>, nam
     m.import_shared(&shared, &name, &progress(&app)).map_err(text)
 }
 
+// ---- Keeping profiles the same as a friend's ----------------------------------------
+
+#[tauri::command(async)]
+fn connect_github(m: State<Manager>, token: String) -> Answer<()> {
+    m.connect_github(&token).map_err(text)
+}
+
+#[tauri::command(async)]
+fn disconnect_github(m: State<Manager>) -> Answer<()> {
+    m.disconnect_github().map_err(text)
+}
+
+#[tauri::command(async)]
+fn sync_status(m: State<Manager>, game: GameId, profile: String, fresh: bool) -> Answer<Option<SyncView>> {
+    m.sync_status(game, &profile, fresh).map_err(text)
+}
+
+#[tauri::command(async)]
+fn publish(m: State<Manager>, game: GameId, profile: String) -> Answer<String> {
+    m.publish(game, &profile).map_err(text)
+}
+
+#[tauri::command(async)]
+fn stop_sync(m: State<Manager>, game: GameId, profile: String) -> Answer<()> {
+    m.stop_sync(game, &profile).map_err(text)
+}
+
+#[tauri::command(async)]
+fn preview_sync(m: State<Manager>, link: String) -> Answer<SyncPreview> {
+    m.preview_sync(&link).map_err(text)
+}
+
+#[tauri::command(async)]
+fn join_sync(app: AppHandle, m: State<Manager>, link: String, name: String) -> Answer<()> {
+    m.join_sync(&link, &name, &progress(&app)).map_err(text)
+}
+
+#[tauri::command(async)]
+fn update_from_shared(
+    app: AppHandle,
+    m: State<Manager>,
+    game: GameId,
+    profile: String,
+) -> Answer<Vec<String>> {
+    m.update_from_shared(game, &profile, &progress(&app)).map_err(text)
+}
+
 // ---- Links ------------------------------------------------------------------------
 
 /// The window can only open these sites, never an address it makes up.
@@ -356,6 +404,8 @@ fn import_shared(app: AppHandle, m: State<Manager>, pending: State<Pending>, nam
 fn open_link(app: AppHandle, target: String) -> Answer<()> {
     let url = match target.as_str() {
         "me3" => "https://me3.help/".to_string(),
+        // Opens GitHub's form with everything filled in. The token can only change gists.
+        "github-token" => "https://github.com/settings/personal-access-tokens/new?name=Uniger&description=Shares+mod+profiles+with+friends&expires_in=366&gists=write".to_string(),
         name if is_mod_name(name) => {
             let (owner, short) = name.rsplit_once('-').ok_or("unknown link")?;
             format!("https://thunderstore.io/c/riskofrain2/p/{owner}/{short}/")
@@ -449,6 +499,14 @@ fn main() {
             open_code,
             open_shared_file,
             import_shared,
+            connect_github,
+            disconnect_github,
+            sync_status,
+            publish,
+            stop_sync,
+            preview_sync,
+            join_sync,
+            update_from_shared,
             open_link,
             open_nexus_mod,
             open_nexus_search,
