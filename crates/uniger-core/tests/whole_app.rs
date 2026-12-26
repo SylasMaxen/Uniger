@@ -134,7 +134,8 @@ impl Rig {
         let folders = Folders { data: at("uniger"), app_data: at("roaming"), local_app_data: at("local") };
         let client = Client::for_site(&at("uniger/cache"), &site);
         let gists = Gists::for_site(&site, &site, Tokens::memory());
-        let app = Manager::with(folders, client, gists, |_| Ok(false));
+        let mut app = Manager::with(folders, client, gists, |_| Ok(false));
+        app.me3_url = format!("{site}/me3.zip");
         app.set_steam(Some(&at("steam"))).unwrap();
 
         let loader = write_zip([
@@ -250,6 +251,47 @@ fn vanilla_is_held_back_when_mods_are_left_in_the_game_folder() {
 }
 
 #[test]
+fn me3_is_installed_updated_and_kept_when_an_update_fails() {
+    let mut r = Rig::new();
+    let own = r.at("uniger/me3/bin/me3.exe");
+    r.app.set_me3(Some(&r.at("local/garyttierney/me3/bin/me3.exe"))).unwrap();
+    assert!(!r.app.overview().unwrap().me3_is_own);
+    fs::remove_dir_all(r.at("local/garyttierney")).unwrap();
+    r.app.create_profile(EldenRing, "Run").unwrap();
+    r.app.switch(EldenRing, Some("Run")).unwrap();
+    assert_eq!(r.app.overview().unwrap().me3, None, "a copy that was removed doesn't count");
+    assert!(r.app.current_plan(EldenRing).is_err());
+    assert!(r.app.install_me3(QUIET).is_err(), "nothing to download yet");
+
+    let release = |version: &'static [u8], files: &[&'static str]| {
+        write_zip(files.iter().map(|f| (*f, version))).unwrap()
+    };
+    let all = ["bin/me3.exe", "bin/me3-launcher.exe", "bin/me3_mod_host.dll"];
+    let offer = |r: &Rig, zip: Vec<u8>| r.pages.lock().unwrap().insert("/me3.zip".into(), zip);
+    for version in [b"one".as_slice(), b"two"] {
+        offer(&r, release(version, &all));
+        r.app.install_me3(QUIET).unwrap();
+        assert_eq!(fs::read(&own).unwrap(), version);
+        let view = r.app.overview().unwrap();
+        assert!(view.me3_is_own && view.me3.as_deref() == Some(&own));
+        assert_eq!(r.app.current_plan(EldenRing).unwrap().program, own);
+    }
+    for broken in [release(b"three", &all[..2]), b"<html>".to_vec()] {
+        offer(&r, broken);
+        assert!(r.app.install_me3(QUIET).is_err());
+        assert_eq!(fs::read(&own).unwrap(), b"two");
+    }
+    let left: Vec<_> = fs::read_dir(r.at("uniger"))
+        .unwrap()
+        .map(|e| e.unwrap().file_name().into_string().unwrap())
+        .collect();
+    assert!(!left.iter().any(|n| n.starts_with(".me3-")), "{left:?}");
+
+    r.app.me3_url = "http://127.0.0.1:1/me3.zip".into();
+    assert!(r.app.install_me3(QUIET).unwrap_err().to_string().contains("downloaded"));
+}
+
+#[test]
 fn nothing_changes_while_the_game_runs() {
     let r = Rig::new();
     r.app.create_profile(EldenRing, "Run").unwrap();
@@ -258,6 +300,7 @@ fn nothing_changes_while_the_game_runs() {
         Manager::with(folders, Client::new(&r.at("cache")), Gists::new(Tokens::memory()), |_| Ok(true));
     assert!(busy.switch(EldenRing, Some("Run")).unwrap_err().to_string().contains("is running"));
     assert!(busy.launch(EldenRing, true).is_err());
+    assert!(busy.install_me3(QUIET).unwrap_err().to_string().contains("is running"));
     assert!(busy.overview().unwrap().games[0].active.is_none());
 }
 

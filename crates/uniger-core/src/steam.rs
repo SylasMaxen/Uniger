@@ -1,4 +1,4 @@
-//! Finding Steam, the games it installed, and me3.
+//! Finding Steam and the games it installed.
 
 use crate::games::Game;
 use std::fs;
@@ -64,16 +64,6 @@ pub fn normalize_game_folder(chosen: &Path, game: &Game) -> Option<PathBuf> {
         .flatten()
         .find(|p| p.join(game.exe).is_file())
         .map(Path::to_path_buf)
-}
-
-/// me3.exe in the places its installer uses, then on PATH.
-pub fn find_me3(local_app_data: &Path) -> Option<PathBuf> {
-    let installed = ["Programs/garyttierney/me3/bin", "garyttierney/me3/bin"]
-        .into_iter()
-        .map(|dir| local_app_data.join(dir));
-    let on_path =
-        std::env::var_os("PATH").map(|p| std::env::split_paths(&p).collect::<Vec<_>>()).unwrap_or_default();
-    installed.chain(on_path).map(|dir| dir.join("me3.exe")).find(|p| p.is_file())
 }
 
 #[cfg(test)]

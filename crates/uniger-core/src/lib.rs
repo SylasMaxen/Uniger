@@ -10,6 +10,7 @@ pub mod games;
 pub mod gist;
 pub mod launch;
 pub mod manager;
+pub mod me3;
 pub mod nexus;
 pub mod r2modman;
 pub mod ror2;

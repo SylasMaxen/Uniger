@@ -6,6 +6,7 @@ use crate::fsutil::{now_millis, validate_profile_name, walk_files};
 use crate::games::{GAMES, Game, GameId};
 use crate::gist::{self, Gists, Tokens};
 use crate::launch::{self, Plan};
+use crate::me3;
 use crate::r2modman::{self, InstalledMod, SharedMod, SharedProfile, Version};
 use crate::ror2;
 use crate::saves::{Backup, SavedFile, Saves};
@@ -47,6 +48,8 @@ pub struct Manager {
     settings: Mutex<Settings>,
     index: RwLock<Option<Arc<Index>>>,
     is_running: fn(&Game) -> Result<bool>,
+    /// Where me3 is downloaded from. Tests point this at a local server.
+    pub me3_url: String,
 }
 
 #[derive(Clone)]
@@ -61,6 +64,8 @@ pub struct Overview {
     pub games: Vec<GameView>,
     pub steam: Option<PathBuf>,
     pub me3: Option<PathBuf>,
+    /// Whether that is the copy Uniger installed, which only Uniger updates.
+    pub me3_is_own: bool,
     pub r2modman_folder: Option<PathBuf>,
     pub share_r2modman_folder: bool,
     /// The connected GitHub account.
@@ -204,6 +209,7 @@ impl Manager {
             settings: Mutex::new(settings),
             index: RwLock::new(None),
             is_running,
+            me3_url: me3::DOWNLOAD.into(),
         }
     }
 
@@ -230,7 +236,9 @@ impl Manager {
     }
 
     fn me3(&self, s: &Settings) -> Option<PathBuf> {
-        s.me3_path.clone().or_else(|| steam::find_me3(&self.folders.local_app_data))
+        // A copy chosen by hand may have been removed since.
+        let chosen = s.me3_path.clone().filter(|p| p.is_file());
+        chosen.or_else(|| me3::find(&self.folders.local_app_data, &self.folders.data))
     }
 
     fn game_folder(&self, s: &Settings, game: GameId) -> Option<PathBuf> {
@@ -309,10 +317,12 @@ impl Manager {
                 })
             })
             .collect::<Result<_>>()?;
+        let me3 = self.me3(&s);
         Ok(Overview {
             games,
             steam: self.steam(&s),
-            me3: self.me3(&s),
+            me3_is_own: me3.as_deref() == Some(&me3::own_exe(&self.folders.data)),
+            me3,
             r2modman_folder: Some(self.r2modman_profiles()).filter(|p| p.is_dir()),
             share_r2modman_folder: s.share_r2modman_folder,
             github: s.github.clone(),
@@ -347,6 +357,15 @@ impl Manager {
         let mut s = self.lock();
         s.me3_path = exe.map(Path::to_path_buf);
         self.store(&s)
+    }
+
+    /// Installs Uniger's own copy of me3, or updates it to the newest release.
+    pub fn install_me3(&self, progress: Progress) -> Result<()> {
+        let _s = self.lock();
+        for game in GAMES.iter().filter(|g| g.souls.is_some()) {
+            self.ensure_closed(game.id)?;
+        }
+        me3::install(&self.me3_url, &self.folders.data, progress).map(|_| ())
     }
 
     pub fn set_steam(&self, folder: Option<&Path>) -> Result<()> {
@@ -559,7 +578,7 @@ impl Manager {
         let dir = self.profile_dir(s, game, name)?;
         match &info.souls {
             Some(souls) => {
-                let me3 = self.me3(s).context("me3 isn't installed. Uniger needs it to load mods for this game. Get it from me3.help, or choose me3.exe in Settings.")?;
+                let me3 = self.me3(s).context("me3 isn't installed. Uniger needs it to load mods for this game. Install it in Settings.")?;
                 let exe = s.game_paths.contains_key(&game).then(|| folder.join(info.exe));
                 let file = SoulsProfile::load(&dir)?.write_me3(&dir, game)?;
                 Ok(launch::through_me3(&me3, souls, &file, exe.as_deref()))

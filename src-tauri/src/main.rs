@@ -75,6 +75,11 @@ fn choose_me3(app: AppHandle, m: State<Manager>) -> Answer<()> {
 }
 
 #[tauri::command(async)]
+fn install_me3(app: AppHandle, m: State<Manager>) -> Answer<()> {
+    m.install_me3(&progress(&app)).map_err(text)
+}
+
+#[tauri::command(async)]
 fn choose_steam(app: AppHandle, m: State<Manager>) -> Answer<()> {
     match pick_folder(&app, "Choose the Steam folder")? {
         Some(dir) => m.set_steam(Some(&dir)).map_err(text),
@@ -464,6 +469,7 @@ fn main() {
             overview,
             choose_game_folder,
             choose_me3,
+            install_me3,
             choose_steam,
             detect_again,
             share_r2modman_folder,

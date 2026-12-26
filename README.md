@@ -50,8 +50,8 @@ The shared profile is a secret GitHub Gist: only the manager can change it, but 
 
 ## Using it
 
-1. Install [me3](https://me3.help/) if you want to mod Elden Ring or Dark Souls III.
-2. Open the latest successful run under **Actions**, then download `uniger-windows-installer`. It isn't signed, so Windows will warn about it.
+1. Open the latest successful run under **Actions**, then download `uniger-windows-installer`. It isn't signed, so Windows will warn about it.
+2. Uniger offers to install [me3](https://me3.help/) when you open Elden Ring or Dark Souls III. It downloads the newest release from me3's GitHub page into its own folder. After a game update, press **Update me3** in Settings if mods stop loading. If you already have me3, Uniger uses that one and leaves updating to you.
 
 Not supported yet: RAR archives (extract them first) and the Epic version of Risk of Rain 2.
 
