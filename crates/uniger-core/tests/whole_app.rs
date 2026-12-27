@@ -251,6 +251,73 @@ fn vanilla_is_held_back_when_mods_are_left_in_the_game_folder() {
 }
 
 #[test]
+fn hand_installed_mods_become_a_profile_and_can_be_put_back() {
+    let r = Rig::new();
+    let game = r.game("ELDEN RING");
+    let clean = snapshot(&game);
+    let toml = "[extension.mod_loader]\nmods = [{ name = \"Armor\", path = \"mod\" }]";
+    for (path, text) in [
+        ("Game/dinput8.dll", "loader"),
+        ("Game/mods/Pause.dll", "pause"),
+        ("Game/mods/Pause/keys.ini", "keys"),
+        ("Game/ME2/config_eldenring.toml", toml),
+        ("Game/ME2/mod/parts/a.dcx", "armor"),
+        ("Game/regulation.bin", "modded"),
+    ] {
+        write(&game.join(path), text);
+    }
+    let before = snapshot(&game);
+    let save = r.at("roaming/EldenRing").join(ACCOUNT).join("ER0000.sl2");
+    r.app.create_profile(EldenRing, "Other").unwrap();
+    r.app.switch(EldenRing, Some("Other")).unwrap();
+    assert_eq!(r.app.launch(EldenRing, false).unwrap().concerns.len(), 1, "a modded start is held back too");
+    r.app.switch(EldenRing, None).unwrap();
+
+    let view = r.app.installed_mods(EldenRing).unwrap();
+    let mut ids: Vec<String> = view.found.iter().map(|f| f.id.clone()).collect();
+    assert_eq!(ids.len(), 5);
+    let import = |name: &str, ids: &[String]| r.app.import_installed(EldenRing, name, ids, QUIET);
+    assert!(import("Other", &ids).is_err(), "the name is taken");
+    assert!(import("Old", &["Game/eldenring.exe".into()]).is_err());
+    assert!(import("Old", &["loader: Elden Mod Loader".into()]).is_err(), "no mods");
+    assert_eq!(snapshot(&game), before);
+    assert_eq!(r.app.overview().unwrap().games[0].profiles, ["Other"]);
+
+    assert_eq!(import("Old", &ids).unwrap().len(), 1, "the modded regulation.bin still needs Steam");
+    let mut expected = clean.clone();
+    expected.insert("Game/mods/Pause/keys.ini".into(), b"keys".to_vec());
+    expected.insert("Game/regulation.bin".into(), b"modded".to_vec());
+    assert_eq!(snapshot(&game), expected);
+    assert_eq!(fs::read_to_string(&save).unwrap(), "vanilla ER");
+    let mods = r.at("uniger/profiles/elden-ring/Old/mods");
+    let files: Vec<String> = snapshot(&mods).into_keys().collect();
+    assert_eq!(
+        files,
+        ["armor/parts/a.dcx", "pause/Pause.dll", "pause/Pause/keys.ini", "regulation-bin/regulation.bin"]
+    );
+    r.app.switch(EldenRing, Some("Old")).unwrap();
+    let me3 = fs::read_to_string(r.at("uniger/profiles/elden-ring/Old/uniger.me3")).unwrap();
+    assert!(
+        me3.contains("path = \"mods/pause/Pause.dll\"") && me3.contains("path = \"mods/armor/\""),
+        "{me3}"
+    );
+    r.app.switch(EldenRing, None).unwrap();
+    let mut view = r.app.installed_mods(EldenRing).unwrap();
+    assert_eq!((view.found.len(), view.held.len()), (1, 1), "only regulation.bin is left to offer");
+
+    let held = view.held.remove(0);
+    assert_eq!((held.profile.as_str(), held.files), ("Old", 4));
+    assert!(r.app.put_back(EldenRing, &held.id).unwrap().is_empty());
+    assert_eq!(snapshot(&game), before);
+
+    ids.retain(|id| id != "Game/regulation.bin");
+    assert!(import("Again", &ids).unwrap().is_empty());
+    let id = r.app.installed_mods(EldenRing).unwrap().held[0].id.clone();
+    r.app.discard_held(EldenRing, &id).unwrap();
+    assert!(r.app.put_back(EldenRing, &id).is_err());
+}
+
+#[test]
 fn me3_is_installed_updated_and_kept_when_an_update_fails() {
     let mut r = Rig::new();
     let own = r.at("uniger/me3/bin/me3.exe");
