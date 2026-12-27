@@ -1,13 +1,16 @@
 //! Everything Uniger does, without the window.
 //!
-//! The game folder is only ever changed by [`deploy`], and saves only by
-//! [`saves`], so those two modules hold the safety rules.
+//! The game folder is only ever changed by [`deploy`], which adds files, and
+//! [`holding`], which moves them out. Saves are only changed by [`saves`]. Those
+//! modules hold the safety rules.
 
 pub mod archive;
 pub mod deploy;
 pub mod fsutil;
 pub mod games;
 pub mod gist;
+pub mod holding;
+pub mod installed;
 pub mod launch;
 pub mod manager;
 pub mod me3;

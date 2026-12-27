@@ -2,9 +2,11 @@
 
 use crate::Progress;
 use crate::deploy;
-use crate::fsutil::{now_millis, validate_profile_name, walk_files};
+use crate::fsutil::{now_millis, sha256_file, validate_profile_name, walk_files};
 use crate::games::{GAMES, Game, GameId};
 use crate::gist::{self, Gists, Tokens};
+use crate::holding::{self, Held};
+use crate::installed::{self, Found, FoundKind, Left};
 use crate::launch::{self, Plan};
 use crate::me3;
 use crate::r2modman::{self, InstalledMod, SharedMod, SharedProfile, Version};
@@ -128,6 +130,15 @@ pub struct SearchResult {
     pub fetched_at: u64,
 }
 
+/// Mods that were installed in the game folder by hand.
+#[derive(Debug, Default, Serialize)]
+pub struct InstalledView {
+    pub found: Vec<Found>,
+    pub left: Vec<Left>,
+    /// Files moved out earlier, which can be put back.
+    pub held: Vec<Held>,
+}
+
 /// A shared profile, shown to the player before anything is installed.
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -143,7 +154,7 @@ pub struct SharedView {
 #[serde(rename_all = "camelCase")]
 pub struct LaunchResult {
     pub started: bool,
-    /// Why a vanilla launch was held back. The player can still go ahead.
+    /// Mods in the game folder that shouldn't be there. The player can still go ahead.
     pub concerns: Vec<String>,
     pub notes: Vec<String>,
     /// Set when the launch was held back because the profile is out of date.
@@ -503,9 +514,9 @@ impl Manager {
         Ok(notes)
     }
 
-    /// Starts the game in its current state. A vanilla launch stops and lists
-    /// its concerns when mods seem to be left in the game folder. A launch with
-    /// an outdated shared profile stops and lists what differs.
+    /// Starts the game in its current state. It stops and lists its concerns when
+    /// mods in the game folder would get in the way. A launch with an outdated
+    /// shared profile stops and lists what differs.
     pub fn launch(&self, game: GameId, ignore_concerns: bool) -> Result<LaunchResult> {
         self.ensure_closed(game)?;
         let active = self.lock().active(game).map(String::from);
@@ -517,7 +528,7 @@ impl Manager {
                 Ok(Some(view)) if view.is_outdated() => {
                     return Ok(LaunchResult {
                         started: false,
-                        concerns: Vec::new(),
+                        concerns: self.concerns(&self.lock(), game, true)?,
                         notes: Vec::new(),
                         sync: Some(view),
                     });
@@ -535,8 +546,8 @@ impl Manager {
             let mut s = self.lock();
             self.ensure_closed(game)?;
             let active = s.active(game).map(String::from);
-            if active.is_none() && !ignore_concerns {
-                let concerns = self.concerns(&s, game)?;
+            if !ignore_concerns {
+                let concerns = self.concerns(&s, game, active.is_some())?;
                 if !concerns.is_empty() {
                     return Ok(LaunchResult { started: false, concerns, notes: Vec::new(), sync: None });
                 }
@@ -549,13 +560,13 @@ impl Manager {
         Ok(LaunchResult { started: true, concerns: Vec::new(), notes, sync: None })
     }
 
-    fn concerns(&self, s: &Settings, game: GameId) -> Result<Vec<String>> {
+    fn concerns(&self, s: &Settings, game: GameId, modded: bool) -> Result<Vec<String>> {
         let dir = self.need_game_folder(s, game)?;
         if game.info().souls.is_some() {
-            return souls::leftovers(game, &dir);
+            return if modded { Ok(souls::clashing_loaders(&dir)) } else { souls::leftovers(game, &dir) };
         }
         let mut out = Vec::new();
-        if dir.join("BepInEx").is_dir() {
+        if !modded && dir.join("BepInEx").is_dir() {
             out.push(
                 "There is a \"BepInEx\" folder in the game folder, so mods were installed there by hand."
                     .into(),
@@ -613,6 +624,105 @@ impl Manager {
         self.ensure_closed(game)?;
         let dir = self.profile_dir(&s, game, profile)?;
         change(&mut SoulsProfile::load(&dir)?, &dir)
+    }
+
+    fn holding(&self, game: GameId) -> PathBuf {
+        self.folders.data.join("holding").join(game.slug())
+    }
+
+    /// Looks for mods that were installed in the game folder by hand.
+    pub fn installed_mods(&self, game: GameId) -> Result<InstalledView> {
+        let s = self.lock();
+        game.souls()?;
+        let held = holding::list(&self.holding(game))?;
+        let Some(dir) = self.game_folder(&s, game) else {
+            return Ok(InstalledView { held, ..Default::default() });
+        };
+        let scan = installed::scan(game, &dir)?;
+        Ok(InstalledView { found: scan.found, left: scan.left, held })
+    }
+
+    /// Turns mods from the game folder into a new profile. They are copied and
+    /// checked first, and the originals are then moved to a holding folder.
+    /// Returns what the player still has to do.
+    pub fn import_installed(
+        &self,
+        game: GameId,
+        name: &str,
+        ids: &[String],
+        progress: Progress,
+    ) -> Result<Vec<String>> {
+        let s = self.lock();
+        game.souls()?;
+        self.ensure_closed(game)?;
+        let install = self.need_game_folder(&s, game)?;
+        let mut chosen = installed::scan(game, &install)?.found;
+        chosen.retain(|f| ids.contains(&f.id));
+        if chosen.len() != ids.len() {
+            bail!("The game folder has changed. Look through the list again.");
+        }
+        if !chosen.iter().any(|f| f.kind != FoundKind::Loader) {
+            bail!("Choose at least one mod.");
+        }
+        let target = self.new_profile_dir(&s, game, name)?;
+        Saves::new(game, &self.folders.app_data, &self.backups())?
+            .backup("Before moving mods out of the game folder", false)?;
+
+        let staging = tempfile::Builder::new()
+            .prefix(".importing-")
+            .tempdir_in(target.parent().context("profile has no folder")?)?;
+        let dir = staging.path().join("profile");
+        let mut profile = SoulsProfile::create(&dir, name)?;
+        let mut out = Vec::new();
+        for (i, item) in chosen.iter().enumerate() {
+            progress(&format!("Copying {}", item.name), i, chosen.len());
+            if item.kind == FoundKind::Loader {
+                for file in &item.files {
+                    out.push((file.clone(), sha256_file(&install.join(file))?));
+                }
+                continue;
+            }
+            let files = item
+                .files
+                .iter()
+                .chain(&item.stay)
+                .map(|f| Ok(f.strip_prefix(&item.base)?.to_path_buf()))
+                .collect::<Result<Vec<_>>>()?;
+            let from = install.join(&item.base);
+            let hashes =
+                profile.add_found(&dir, &from, &files, &item.name, item.parts.clone(), item.enabled)?;
+            // `files` come first, so the ones that stay fall off the end.
+            out.extend(item.files.iter().cloned().zip(hashes));
+        }
+        fs::rename(&dir, &target).context("The new profile's folder couldn't be created.")?;
+        progress("Moving the originals", chosen.len(), chosen.len());
+        if !out.is_empty()
+            && let Err(e) = holding::take_out(&self.holding(game), now_millis(), name, &install, &out)
+        {
+            let _ = fs::remove_dir_all(&target);
+            return Err(e);
+        }
+        let mut notes = Vec::new();
+        if let Some(data) = chosen.iter().find(|f| f.kind == FoundKind::GameData) {
+            notes.push(format!(
+                "The modded {} is still in the game folder. In Steam, use Verify integrity of game files to get the original back.",
+                data.name
+            ));
+        }
+        Ok(notes)
+    }
+
+    /// Moves files that an import took out back into the game folder.
+    pub fn put_back(&self, game: GameId, id: &str) -> Result<Vec<String>> {
+        let _s = self.lock();
+        self.ensure_closed(game)?;
+        holding::put_back(&self.holding(game), id)
+    }
+
+    /// Deletes files that an import took out.
+    pub fn discard_held(&self, game: GameId, id: &str) -> Result<()> {
+        let _s = self.lock();
+        holding::discard(&self.holding(game), id)
     }
 
     fn backups(&self) -> PathBuf {

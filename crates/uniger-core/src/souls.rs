@@ -16,7 +16,7 @@ const PROFILE_FILE: &str = "profile.json";
 const ME3_FILE: &str = "uniger.me3";
 
 /// Folders that sit at the top of a FromSoftware asset mod.
-const ASSET_FOLDERS: [&str; 25] = [
+pub(crate) const ASSET_FOLDERS: [&str; 25] = [
     "action",
     "adhoc",
     "asset",
@@ -281,14 +281,74 @@ impl SoulsProfile {
         let stem = if source.is_dir() { source.file_name() } else { source.file_stem() };
         let (name, nexus) =
             stem.map(|s| read_name(&s.to_string_lossy())).unwrap_or_else(|| ("Mod".into(), None));
-        let content_sha256 = Some(content_hash(&content)?);
-        let base = slug(&name);
-        let id = std::iter::once(base.clone())
+        self.adopt(
+            dir,
+            &content,
+            SoulsMod {
+                id: String::new(),
+                name,
+                enabled: true,
+                parts,
+                archive_sha256,
+                content_sha256: None,
+                nexus,
+            },
+        )
+    }
+
+    /// Adds a mod that was found in the game folder: `files` in `from`, loaded
+    /// the way `parts` says. Each copy is checked. Returns the files' hashes.
+    pub fn add_found(
+        &mut self,
+        dir: &Path,
+        from: &Path,
+        files: &[PathBuf],
+        name: &str,
+        parts: Vec<Part>,
+        enabled: bool,
+    ) -> Result<Vec<String>> {
+        let mods = dir.join("mods");
+        fs::create_dir_all(&mods)?;
+        let staging = tempfile::Builder::new().prefix(".adding-").tempdir_in(&mods)?;
+        let content = staging.path().join("content");
+        let mut hashes = Vec::new();
+        for rel in files {
+            let (source, to) = (from.join(rel), content.join(rel));
+            fs::create_dir_all(to.parent().context("file has no folder")?)?;
+            fs::copy(&source, &to).with_context(|| format!("copying {}", source.display()))?;
+            let hash = sha256_file(&source)?;
+            if sha256_file(&to)? != hash {
+                bail!("{} wasn't copied correctly. Nothing was moved.", source.display());
+            }
+            hashes.push(hash);
+        }
+        self.adopt(
+            dir,
+            &content,
+            SoulsMod {
+                id: String::new(),
+                name: name.to_string(),
+                enabled,
+                parts,
+                archive_sha256: None,
+                content_sha256: None,
+                nexus: None,
+            },
+        )?;
+        Ok(hashes)
+    }
+
+    /// Moves a mod's finished files into the profile and lists it.
+    fn adopt(&mut self, dir: &Path, content: &Path, mut item: SoulsMod) -> Result<&SoulsMod> {
+        let mods = dir.join("mods");
+        item.content_sha256 = Some(content_hash(content)?);
+        let base = slug(&item.name);
+        item.id = std::iter::once(base.clone())
             .chain((2..).map(|n| format!("{base}-{n}")))
             .find(|id| !mods.join(id).exists())
             .expect("there is always a free number");
-        fs::rename(&content, mods.join(&id))?;
-        self.mods.push(SoulsMod { id, name, enabled: true, parts, archive_sha256, content_sha256, nexus });
+        fs::rename(content, mods.join(&item.id))?;
+        self.mods.push(item);
         self.save(dir)?;
         Ok(self.mods.last().expect("just added"))
     }
@@ -384,6 +444,27 @@ impl SoulsProfile {
     }
 }
 
+/// Loaders in the game folder that also start when me3 starts the game.
+pub fn clashing_loaders(install: &Path) -> Vec<String> {
+    ["dinput8.dll", "winhttp.dll"]
+        .iter()
+        .filter(|name| install.join("Game").join(name).is_file())
+        .map(|name| format!("{name} is in the game folder. It usually belongs to an older mod loader."))
+        .collect()
+}
+
+fn has_loose_dll(dir: &Path) -> Result<bool> {
+    if !dir.is_dir() {
+        return Ok(false);
+    }
+    for entry in fs::read_dir(dir)? {
+        if entry?.path().extension().is_some_and(|e| e.eq_ignore_ascii_case("dll")) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 /// Signs of mods installed by hand in the game folder, which would still be
 /// active in vanilla.
 pub fn leftovers(game: GameId, install: &Path) -> Result<Vec<String>> {
@@ -397,7 +478,11 @@ pub fn leftovers(game: GameId, install: &Path) -> Result<Vec<String>> {
             found.push(format!("{name} is in the game folder. It usually belongs to a mod loader."));
         }
     }
-    for name in ["mod", "mods", "SeamlessCoop"].iter().chain(&ASSET_FOLDERS) {
+    // Settings can stay in "mods" after its mods were moved to a profile.
+    if has_loose_dll(&dir.join("mods"))? {
+        found.push("There are mods in the \"mods\" folder in the game folder.".into());
+    }
+    for name in ["mod", "SeamlessCoop"].iter().chain(&ASSET_FOLDERS) {
         if dir.join(name).is_dir() && !STOCK_FOLDERS.contains(name) {
             found.push(format!(
                 "There is a \"{name}\" folder in the game folder. It usually belongs to a mod."
@@ -422,7 +507,7 @@ pub fn leftovers(game: GameId, install: &Path) -> Result<Vec<String>> {
 }
 
 /// Asset folders that an untouched install also has.
-const STOCK_FOLDERS: [&str; 4] = ["movie", "sd", "sound", "adhoc"];
+pub(crate) const STOCK_FOLDERS: [&str; 4] = ["movie", "sd", "sound", "adhoc"];
 
 #[cfg(test)]
 mod tests {

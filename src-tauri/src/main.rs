@@ -12,8 +12,8 @@ use tauri_plugin_dialog::DialogExt;
 use tauri_plugin_opener::OpenerExt;
 use uniger_core::games::GameId;
 use uniger_core::manager::{
-    Folders, LaunchResult, Manager, Overview, SavesView, SearchResult, SharedView, SoulsView, SyncPreview,
-    SyncView, UnityMod,
+    Folders, InstalledView, LaunchResult, Manager, Overview, SavesView, SearchResult, SharedView, SoulsView,
+    SyncPreview, SyncView, UnityMod,
 };
 use uniger_core::nexus::{self, Nexus, NexusResult, NexusSort};
 use uniger_core::r2modman::{SharedProfile, is_mod_name, parse_r2z};
@@ -227,6 +227,32 @@ fn toggle_part(
 #[tauri::command(async)]
 fn move_mod(m: State<Manager>, game: GameId, profile: String, id: String, index: usize) -> Answer<()> {
     m.edit_souls(game, &profile, |p, dir| p.move_mod(dir, &id, index)).map_err(text)
+}
+
+#[tauri::command(async)]
+fn installed_mods(m: State<Manager>, game: GameId) -> Answer<InstalledView> {
+    m.installed_mods(game).map_err(text)
+}
+
+#[tauri::command(async)]
+fn import_installed(
+    app: AppHandle,
+    m: State<Manager>,
+    game: GameId,
+    name: String,
+    ids: Vec<String>,
+) -> Answer<Vec<String>> {
+    m.import_installed(game, &name, &ids, &progress(&app)).map_err(text)
+}
+
+#[tauri::command(async)]
+fn put_back(m: State<Manager>, game: GameId, id: String) -> Answer<Vec<String>> {
+    m.put_back(game, &id).map_err(text)
+}
+
+#[tauri::command(async)]
+fn discard_held(m: State<Manager>, game: GameId, id: String) -> Answer<()> {
+    m.discard_held(game, &id).map_err(text)
 }
 
 #[tauri::command(async)]
@@ -494,6 +520,10 @@ fn main() {
             toggle_mod,
             toggle_part,
             move_mod,
+            installed_mods,
+            import_installed,
+            put_back,
+            discard_held,
             saves_view,
             back_up_saves,
             restore_save,

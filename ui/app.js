@@ -1,4 +1,5 @@
 import { ask, h, notify } from "./dom.js";
+import { installedBanner, installedPage, review } from "./installed.js";
 import { findMods, soulsMods, soulsSaves } from "./souls.js";
 import { follow, heldBack, syncBanner, syncSection } from "./sync.js";
 import { getMods, sharing, unityMods } from "./unity.js";
@@ -137,12 +138,13 @@ async function offerMe3(game) {
 
 async function gamePage(game) {
   const profile = view.profile;
-  const tabs = game.isSouls ? (profile === null ? ["Saves"] : ["Mods", "Find mods", "Saves", "Share"]) : profile === null ? [] : ["Mods", "Get mods", "Share"];
+  const tabs = game.isSouls ? (profile === null ? ["Saves", "Already installed"] : ["Mods", "Find mods", "Saves", "Share"]) : profile === null ? [] : ["Mods", "Get mods", "Share"];
   const tab = tabs.includes(view.tab) ? view.tab : tabs[0];
   const pages = {
     Mods: game.isSouls ? soulsMods : unityMods,
     "Find mods": findMods,
     Saves: soulsSaves,
+    "Already installed": installedPage,
     "Get mods": getMods,
     Share: async () => [syncSection(game, profile, status, overview.github), !game.isSouls && (await sharing(game, profile))],
   };
@@ -163,6 +165,7 @@ async function gamePage(game) {
     needsMe3(game) && h("div", { class: "note stack" },
       h("p", {}, `me3 isn't installed. ${game.name} needs it to start with mods.`),
       h("button", { onclick: installMe3 }, "Install me3")),
+    game.isSouls && installedBanner(game),
     profilePicker(game),
     statePanel(game, profile),
     profile !== null && syncBanner(game, profile, status),
@@ -221,20 +224,27 @@ async function play(game, ignoreConcerns = false) {
   if (started) return notify(`Starting ${game.name}.`);
   if (sync) {
     const next = await heldBack(game, game.active, sync);
-    if (next) await play(game, next === "anyway");
-    return;
+    if (!next) return;
+    // Choosing to play out of date doesn't answer the other question.
+    if (next !== "anyway" || concerns.length === 0) return play(game, next === "anyway");
   }
+  const modded = game.active !== null;
   const go = await ask({
-    title: "Mods may still be active",
+    title: modded ? "Another mod loader is in the game folder" : "Mods may still be active",
     body: [
       h("ul", {}, concerns.map((c) => h("li", {}, c))),
-      h("p", {}, game.isSouls
+      h("p", {}, modded
+        ? "It starts together with me3, which can crash the game or load mods twice."
+        : game.isSouls
         ? "Going online like this can get your account banned. Remove these files, or use Verify integrity of game files in Steam."
         : "Uniger didn't add these, so it won't remove them."),
     ],
+    other: game.isSouls && "Look through them",
     confirm: "Play anyway",
+    modded,
   });
-  if (go) await play(game, true);
+  if (go === "other") await review();
+  else if (go) await play(game, true);
 }
 
 async function create(game) {

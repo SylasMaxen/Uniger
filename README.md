@@ -20,9 +20,20 @@ Dark Souls III has no anti-cheat program to turn on or off. Risk of Rain 2 profi
 - Saves are backed up before every switch and every start.
 - There is no option to take modded Elden Ring or Dark Souls III onto the official servers, because that can get an account banned.
 - Every file added to a game folder is recorded first, so returning to vanilla works even after a crash.
-- Before a vanilla start, Uniger looks for mods installed by hand and warns about them.
+- Before a vanilla start, Uniger looks for mods installed by hand and warns about them. Before a modded start it looks for older mod loaders, which can crash the game together with me3.
 
 Mods are programs. Uniger can't tell whether one is malicious.
+
+## Mods you already installed
+
+If mods are already in the Elden Ring or Dark Souls III folder, Uniger offers to move them into a new profile. You can also find this under **Vanilla > Already installed**.
+
+- **What it moves:** mods set up through Elden Mod Loader, Mod Engine or Mod Engine 2, if they are inside the game's folder. The old loader is set aside, because me3 replaces it.
+- **What it leaves:** loose game files, because a tool such as UXM may have unpacked them; Seamless Co-op, which has its own launcher and save; and files it doesn't recognise.
+- **`regulation.bin` (`Data0.bdt` in Dark Souls III):** Uniger can't tell whether it's modded. If you tick it, the profile gets a copy, and you restore the original with **Verify integrity of game files** in Steam.
+- **Settings:** settings in `Game/mods` are copied and also stay there, because some mods only look in that folder.
+
+Saves are backed up and every copy is checked before an original moves. The originals go to a holding folder, and **Undo** puts them back.
 
 ## r2modman
 
@@ -59,7 +70,7 @@ Not supported yet: RAR archives (extract them first) and the Epic version of Ris
 
 ## Working on it
 
-- `crates/uniger-core` holds all the logic, with no window code. `deploy.rs` is the only code that changes game folders, and `saves.rs` the only code that writes saves.
+- `crates/uniger-core` holds all the logic, with no window code. `deploy.rs` (adding files) and `holding.rs` (moving them out) are the only code that changes game folders, and `saves.rs` the only code that writes saves.
 - `src-tauri` connects it to the window, and `ui` is the window: plain HTML, CSS and JavaScript with no build step.
 
 ```
