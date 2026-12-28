@@ -13,7 +13,7 @@ use tauri_plugin_opener::OpenerExt;
 use uniger_core::games::GameId;
 use uniger_core::manager::{
     Folders, InstalledView, LaunchResult, Manager, Overview, SavesView, SearchResult, SharedView, SoulsView,
-    SyncPreview, SyncView, UnityMod,
+    SyncPreview, SyncView, UnityMod, VanillaView,
 };
 use uniger_core::nexus::{self, Nexus, NexusResult, NexusSort};
 use uniger_core::r2modman::{SharedProfile, is_mod_name, parse_r2z};
@@ -253,6 +253,21 @@ fn put_back(m: State<Manager>, game: GameId, id: String) -> Answer<Vec<String>> 
 #[tauri::command(async)]
 fn discard_held(m: State<Manager>, game: GameId, id: String) -> Answer<()> {
     m.discard_held(game, &id).map_err(text)
+}
+
+#[tauri::command(async)]
+fn vanilla_view(m: State<Manager>, game: GameId) -> Answer<VanillaView> {
+    m.vanilla_view(game).map_err(text)
+}
+
+#[tauri::command(async)]
+fn make_vanilla(app: AppHandle, m: State<Manager>, game: GameId) -> Answer<Vec<String>> {
+    m.make_vanilla(game, &progress(&app)).map_err(text)
+}
+
+#[tauri::command(async)]
+fn undo_vanilla(m: State<Manager>, game: GameId) -> Answer<Vec<String>> {
+    m.undo_vanilla(game).map_err(text)
 }
 
 #[tauri::command(async)]
@@ -522,6 +537,9 @@ fn main() {
             move_mod,
             installed_mods,
             import_installed,
+            vanilla_view,
+            make_vanilla,
+            undo_vanilla,
             put_back,
             discard_held,
             saves_view,

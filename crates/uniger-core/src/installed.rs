@@ -66,22 +66,22 @@ pub struct Installed {
     pub left: Vec<Left>,
 }
 
-struct Scan<'a> {
+pub(crate) struct Scan<'a> {
     install: &'a Path,
-    out: Installed,
+    pub(crate) out: Installed,
     /// Lowercase paths that already belong to something found.
-    claimed: BTreeSet<String>,
+    pub(crate) claimed: BTreeSet<String>,
 }
 
-fn key(path: &Path) -> String {
+pub(crate) fn key(path: &Path) -> String {
     slashed(path).to_lowercase()
 }
 
-fn lower(path: &Path) -> String {
+pub(crate) fn lower(path: &Path) -> String {
     path.file_name().map(|n| n.to_string_lossy().to_lowercase()).unwrap_or_default()
 }
 
-fn has_dll_ending(path: &Path) -> bool {
+pub(crate) fn has_dll_ending(path: &Path) -> bool {
     path.extension().is_some_and(|e| e.eq_ignore_ascii_case("dll"))
 }
 
@@ -107,33 +107,33 @@ fn ini_value<'a>(ini: &'a [(String, String)], key: &str) -> Option<&'a str> {
 }
 
 impl Scan<'_> {
-    fn text(&self, rel: &Path) -> Option<String> {
+    pub(crate) fn text(&self, rel: &Path) -> Option<String> {
         let bytes = fs::read(self.install.join(rel)).ok()?;
         let text = String::from_utf8_lossy(&bytes);
         Some(text.trim_start_matches('\u{feff}').to_string())
     }
 
-    fn is_file(&self, rel: &Path) -> bool {
+    pub(crate) fn is_file(&self, rel: &Path) -> bool {
         fs::symlink_metadata(self.install.join(rel)).is_ok_and(|m| m.is_file())
     }
 
     /// Whether this is a folder that isn't reached through a link, which could
     /// lead out of the game folder.
-    fn is_dir(&self, rel: &Path) -> bool {
+    pub(crate) fn is_dir(&self, rel: &Path) -> bool {
         rel.ancestors()
             .filter(|a| !a.as_os_str().is_empty())
             .all(|a| fs::symlink_metadata(self.install.join(a)).is_ok_and(|m| m.is_dir()))
     }
 
     /// The files and folders directly in `rel`, sorted.
-    fn entries(&self, rel: &Path) -> Vec<PathBuf> {
+    pub(crate) fn entries(&self, rel: &Path) -> Vec<PathBuf> {
         let Ok(dir) = fs::read_dir(self.install.join(rel)) else { return Vec::new() };
         let mut out: Vec<_> = dir.flatten().map(|e| rel.join(e.file_name())).collect();
         out.sort_by_key(|p| key(p));
         out
     }
 
-    fn walk(&self, rel: &Path) -> Result<Vec<PathBuf>> {
+    pub(crate) fn walk(&self, rel: &Path) -> Result<Vec<PathBuf>> {
         Ok(walk_files(&self.install.join(rel))?.into_iter().map(|f| rel.join(f)).collect())
     }
 
@@ -463,13 +463,17 @@ fn slashed_raw(path: &Path) -> String {
 
 /// Looks through the game's install folder.
 pub fn scan(game: GameId, install: &Path) -> Result<Installed> {
+    Ok(look(game, install)?.out)
+}
+
+pub(crate) fn look(game: GameId, install: &Path) -> Result<Scan<'_>> {
     let souls = game.souls()?;
     let mut scan = Scan { install, out: Installed::default(), claimed: BTreeSet::new() };
     scan.elden_mod_loader()?;
     scan.mod_engine_1()?;
     scan.mod_engine_2(souls.me3_name)?;
     scan.everything_else(game);
-    Ok(scan.out)
+    Ok(scan)
 }
 
 #[cfg(test)]

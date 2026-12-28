@@ -306,7 +306,7 @@ fn hand_installed_mods_become_a_profile_and_can_be_put_back() {
     assert_eq!((view.found.len(), view.held.len()), (1, 1), "only regulation.bin is left to offer");
 
     let held = view.held.remove(0);
-    assert_eq!((held.profile.as_str(), held.files), ("Old", 4));
+    assert_eq!((held.profile.as_deref(), held.files), (Some("Old"), 4));
     assert!(r.app.put_back(EldenRing, &held.id).unwrap().is_empty());
     assert_eq!(snapshot(&game), before);
 
@@ -315,6 +315,108 @@ fn hand_installed_mods_become_a_profile_and_can_be_put_back() {
     let id = r.app.installed_mods(EldenRing).unwrap().held[0].id.clone();
     r.app.discard_held(EldenRing, &id).unwrap();
     assert!(r.app.put_back(EldenRing, &id).is_err());
+}
+
+/// The same names as in a real folder with ReShade and the anti-cheat toggler.
+fn add_reshade_and_toggler(game: &Path) {
+    let crosire: String = "crosire".chars().flat_map(|c| [c, '\0']).collect();
+    for (path, text) in [
+        ("amd_ags_x64.dll", "stock"),
+        ("regulation.bin", "stock"),
+        ("steam_api64.dll", "stock"),
+        ("movie/a.bk2", "stock"),
+        ("crashdumps/metadata", "stock"),
+        ("dxgi.dll", crosire.as_str()),
+        ("ReShade.ini", "[GENERAL]\nPresetPath=.\\REVENANT_Lush.ini"),
+        ("ReShade.log", "log"),
+        ("ReShadePreset.ini", ""),
+        ("REVENANT_Lush.ini", "PreprocessorDefinitions=A=1\nTechniques=Border@Border.fx"),
+        ("reshade-shaders/Shaders/PD80/a.fx", "a"),
+        ("reshade-shaders/Textures/lut.png", "b"),
+        ("anti_cheat_toggler_config.ini", "[anti_cheat_toggler]"),
+        ("anti_cheat_toggler_log.txt", "log"),
+        ("anti_cheat_toggler_mod_list.txt", "dxgi.dll"),
+        ("start_game_in_offline_mode.exe", "offline"),
+        ("toggle_anti_cheat.exe", "toggler"),
+        ("winhttp.dll", "safeguard"),
+        ("steam_appid.txt", "1245620"),
+        ("start_protected_game.exe.original", "older anti-cheat"),
+    ] {
+        write(&game.join("Game").join(path), text);
+    }
+}
+
+#[test]
+fn one_press_makes_the_game_vanilla_and_one_puts_the_mods_back() {
+    let r = Rig::new();
+    let game = r.game("ELDEN RING");
+    add_reshade_and_toggler(&game);
+    let before = snapshot(&game);
+    r.app.create_profile(EldenRing, "Run").unwrap();
+    r.app.switch(EldenRing, Some("Run")).unwrap();
+    let view = r.app.vanilla_view(EldenRing).unwrap();
+    let groups: Vec<_> = view.groups.iter().map(|g| (g.name.as_str(), g.files)).collect();
+    assert_eq!(groups, [("ReShade", 7), ("Anti-cheat toggler", 8)]);
+
+    for _ in 0..3 {
+        assert!(r.app.make_vanilla(EldenRing, QUIET).unwrap().is_empty());
+        let files = snapshot(&game.join("Game"));
+        let names: Vec<_> = files.keys().map(String::as_str).collect();
+        let own = [
+            "amd_ags_x64.dll",
+            "crashdumps/metadata",
+            "eldenring.exe",
+            "movie/a.bk2",
+            "regulation.bin",
+            "start_protected_game.exe",
+            "steam_api64.dll",
+        ];
+        assert_eq!(names, own);
+        assert_eq!(files["start_protected_game.exe"], b"anti-cheat");
+        assert!(!game.join("Game/reshade-shaders").exists());
+        assert_eq!(r.args(EldenRing), "steam.exe -applaunch 1245620");
+        let view = r.app.vanilla_view(EldenRing).unwrap();
+        assert!(view.groups.is_empty() && view.left.is_empty() && view.held.len() == 1);
+
+        assert!(r.app.undo_vanilla(EldenRing).unwrap().is_empty());
+        assert_eq!(snapshot(&game), before);
+        assert!(!game.join("Uniger set aside").exists());
+        assert!(r.args(EldenRing).starts_with("me3.exe"), "the profile is active again");
+    }
+}
+
+#[test]
+fn the_vanilla_switch_undoes_a_turned_off_anti_cheat() {
+    let r = Rig::new();
+    let game = r.game("ELDEN RING");
+    add_reshade_and_toggler(&game);
+    let guard = game.join("Game/start_protected_game.exe");
+    write(&guard, "toggler");
+    let before = snapshot(&game);
+    assert!(r.app.make_vanilla(EldenRing, QUIET).unwrap().is_empty());
+    assert_eq!(fs::read_to_string(&guard).unwrap(), "older anti-cheat");
+    assert!(r.app.undo_vanilla(EldenRing).unwrap().is_empty());
+    assert_eq!(snapshot(&game), before);
+}
+
+#[test]
+fn mods_added_while_vanilla_are_set_aside_and_come_back_too() {
+    let r = Rig::new();
+    let game = r.game("ELDEN RING");
+    add_reshade_and_toggler(&game);
+    let before = snapshot(&game);
+    r.app.make_vanilla(EldenRing, QUIET).unwrap();
+    write(&game.join("Game/dxgi.dll"), "newer");
+    r.app.make_vanilla(EldenRing, QUIET).unwrap();
+    assert_eq!(r.app.vanilla_view(EldenRing).unwrap().held.len(), 2);
+    assert_eq!(r.app.undo_vanilla(EldenRing).unwrap().len(), 2, "the older dxgi.dll is kept and named");
+    assert_eq!(fs::read_to_string(game.join("Game/dxgi.dll")).unwrap(), "newer");
+    let held = r.app.installed_mods(EldenRing).unwrap().held;
+    assert_eq!(held.len(), 1);
+    r.app.discard_held(EldenRing, &held[0].id).unwrap();
+    let mut after = snapshot(&game);
+    after.insert("Game/dxgi.dll".into(), before["Game/dxgi.dll"].clone());
+    assert_eq!(after, before);
 }
 
 #[test]

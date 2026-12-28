@@ -41,7 +41,7 @@ export async function installedPage(game) {
         h("div", { class: "grow" }, h("span", { class: "name" }, l.what), h("span", { class: "quiet" }, l.why)))))),
     held.length > 0 && h("section", { class: "stack wide" },
       h("h2", {}, "Moved out of the game folder"),
-      h("p", { class: "quiet" }, "These originals are kept so you can undo the move. Delete them once your profile works, to free up space."),
+      h("p", { class: "quiet" }, "These files are kept so you can undo the move."),
       h("ul", { class: "list" }, held.map((item) => heldRow(game, item)))),
   ];
 }
@@ -90,16 +90,20 @@ function heldRow(game, item) {
   const at = { game: game.id, id: item.id };
   return h("li", {},
     h("div", { class: "grow" },
-      h("span", { class: "name" }, `For "${item.profile}"`),
+      h("span", { class: "name" }, item.profile === null ? "Set aside for Vanilla" : `For "${item.profile}"`),
       h("span", { class: "quiet num" }, `${plural(item.files, "file", "files")}, ${new Date(item.created).toLocaleString(undefined, { dateStyle: "medium", timeStyle: "short" })}`)),
     h("button", { onclick: action("put_back", at, (warnings) => {
       warnings.forEach((w) => notify(w, true));
-      notify("The originals are back in the game folder. The profile still has its copies, so delete it if you don't need it.");
+      notify(item.profile === null
+        ? "The files are back in the game folder."
+        : "The originals are back in the game folder. The profile still has its copies, so delete it if you don't need it.");
     }) }, "Undo"),
     h("button", { class: "plain", onclick: async () => {
       const go = await ask({
         title: "Delete the originals?",
-        body: [h("p", {}, "You can't undo the move after this. The copies in the profile stay.")],
+        body: [h("p", {}, item.profile === null
+          ? "These are the only copies. You can't put them back after this."
+          : "You can't undo the move after this. The copies in the profile stay.")],
         confirm: "Delete",
       });
       if (go) await action("discard_held", at)();
