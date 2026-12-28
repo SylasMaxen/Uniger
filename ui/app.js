@@ -2,6 +2,7 @@ import { ask, h, notify } from "./dom.js";
 import { installedBanner, installedPage, review } from "./installed.js";
 import { findMods, soulsMods, soulsSaves } from "./souls.js";
 import { follow, heldBack, syncBanner, syncSection } from "./sync.js";
+import { cleanFirst, vanillaSwitch } from "./vanilla.js";
 import { getMods, sharing, unityMods } from "./unity.js";
 import { updateButton, updateSettings, watchForUpdates } from "./updates.js";
 
@@ -168,6 +169,7 @@ async function gamePage(game) {
     game.isSouls && installedBanner(game),
     profilePicker(game),
     statePanel(game, profile),
+    profile === null && game.isSouls && game.path && (await vanillaSwitch(game)),
     profile !== null && syncBanner(game, profile, status),
     tabs.length > 0 && h("div", { class: "tabs", role: "tablist" },
       tabs.map((name) => h("button", { role: "tab", ariaSelected: String(name === tab), onclick: () => show({ tab: name }) }, name))),
@@ -229,6 +231,10 @@ async function play(game, ignoreConcerns = false) {
     if (next !== "anyway" || concerns.length === 0) return play(game, next === "anyway");
   }
   const modded = game.active !== null;
+  if (!modded && game.isSouls) {
+    const next = await cleanFirst(game, concerns);
+    if (next) return next === "cancel" ? undefined : play(game, next === "anyway");
+  }
   const go = await ask({
     title: modded ? "Another mod loader is in the game folder" : "Mods may still be active",
     body: [

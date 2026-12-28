@@ -24,6 +24,16 @@ Dark Souls III has no anti-cheat program to turn on or off. Risk of Rain 2 profi
 
 Mods are programs. Uniger can't tell whether one is malicious.
 
+## Making the game folder vanilla
+
+If you put mods into the Elden Ring or Dark Souls III folder yourself, press **Make it vanilla** on the Vanilla page. Uniger moves them to `Uniger set aside`, next to the `Game` folder, and switches to Vanilla. **Put my mods back** returns every file to its place, and also your profile if one was active.
+
+- **What it recognises:** ReShade with its shaders and presets, the anti-cheat toggler, Elden Mod Loader, Mod Engine, Seamless Co-op, and other `.dll` files with names that mods use to get started.
+- **Anti-cheat:** if a toggler replaced `start_protected_game.exe`, the original goes back in place. If a game update already brought a newer one, that one stays.
+- **What it can't fix:** loose game files such as a `parts` folder, and a modded `regulation.bin` (`Data0.bdt` in Dark Souls III). Use **Verify integrity of game files** in Steam for those.
+
+If a file exists again when you put your mods back, the one in the game folder stays and Uniger tells you.
+
 ## Mods you already installed
 
 If mods are already in the Elden Ring or Dark Souls III folder, Uniger offers to move them into a new profile. You can also find this under **Vanilla > Already installed**.
@@ -70,7 +80,7 @@ Not supported yet: RAR archives (extract them first) and the Epic version of Ris
 
 ## Working on it
 
-- `crates/uniger-core` holds all the logic, with no window code. `deploy.rs` (adding files) and `holding.rs` (moving them out) are the only code that changes game folders, and `saves.rs` the only code that writes saves.
+- `crates/uniger-core` holds all the logic, with no window code. `deploy.rs` (adding files) and `holding.rs` (moving them out, and back) are the only code that changes game folders, and `saves.rs` the only code that writes saves.
 - `src-tauri` connects it to the window, and `ui` is the window: plain HTML, CSS and JavaScript with no build step.
 
 ```

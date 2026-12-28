@@ -27,6 +27,8 @@ pub struct Settings {
 pub struct GameState {
     /// The active profile, or `None` for vanilla.
     pub active: Option<String>,
+    /// The profile to go back to when the mods in the game folder are put back.
+    pub return_to: Option<String>,
     /// Hash of each account's vanilla save when modded play last began.
     pub vanilla_saves: BTreeMap<String, String>,
 }

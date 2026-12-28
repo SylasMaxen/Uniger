@@ -55,6 +55,23 @@ const OTHER_LOADERS: [&str; 6] = [
     "me3_mod_host.dll",
 ];
 
+/// Windows libraries that programs load from their own folder first, so mods
+/// use the names to get started. Neither game comes with any of them.
+pub(crate) const PROXY_DLLS: [&str; 12] = [
+    "dinput8.dll",
+    "winhttp.dll",
+    "dxgi.dll",
+    "d3d9.dll",
+    "d3d11.dll",
+    "d3d12.dll",
+    "opengl32.dll",
+    "version.dll",
+    "winmm.dll",
+    "wininet.dll",
+    "xinput1_3.dll",
+    "xinput1_4.dll",
+];
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SoulsProfile {
@@ -465,15 +482,41 @@ fn has_loose_dll(dir: &Path) -> Result<bool> {
     Ok(false)
 }
 
+/// Starts Easy Anti-Cheat and then the game.
+pub(crate) const GUARD: &str = "start_protected_game.exe";
+
+/// Whether `file` is something that turns anti-cheat off when it takes the
+/// place of [`GUARD`]: a copy of the game itself, or of the anti-cheat toggler.
+pub(crate) fn is_fake_guard(game: GameId, install: &Path, file: &Path) -> Result<bool> {
+    let size = fs::metadata(file)?.len();
+    // The real one is about 4 MB, and the game more than 80.
+    if size > 30_000_000 {
+        return Ok(true);
+    }
+    let dir = install.join("Game");
+    let others = [install.join(game.info().exe), dir.join("toggle_anti_cheat.exe")];
+    for other in others.into_iter().chain([dir.join("start_game_in_offline_mode.exe")]) {
+        if fs::metadata(&other).is_ok_and(|m| m.len() == size) && sha256_file(&other)? == sha256_file(file)? {
+            return Ok(true);
+        }
+    }
+    // Another version of the toggler. Its programs carry the project's name.
+    let bytes = fs::read(file)?;
+    Ok(bytes.windows(10).any(|w| w == b"EacToggler"))
+}
+
 /// Signs of mods installed by hand in the game folder, which would still be
 /// active in vanilla.
 pub fn leftovers(game: GameId, install: &Path) -> Result<Vec<String>> {
     let souls = game.souls()?;
     let dir = install.join("Game");
     let mut found = Vec::new();
-    for name in
-        OTHER_LOADERS.iter().chain(&["modengine.ini", "config_eldenring.toml", "config_darksouls3.toml"])
-    {
+    let names: BTreeSet<&str> = OTHER_LOADERS
+        .into_iter()
+        .chain(PROXY_DLLS)
+        .chain(["modengine.ini", "config_eldenring.toml", "config_darksouls3.toml"])
+        .collect();
+    for name in names {
         if dir.join(name).is_file() {
             found.push(format!("{name} is in the game folder. It usually belongs to a mod loader."));
         }
@@ -490,17 +533,11 @@ pub fn leftovers(game: GameId, install: &Path) -> Result<Vec<String>> {
         }
     }
     if souls.has_anti_cheat {
-        // A common trick replaces the anti-cheat launcher with the game itself.
-        let (guard, exe) = (dir.join("start_protected_game.exe"), install.join(game.info().exe));
+        let guard = dir.join(GUARD);
         if !guard.is_file() {
             found.push("start_protected_game.exe is missing, so anti-cheat can't start.".into());
-        } else if fs::metadata(&guard)?.len() == fs::metadata(&exe)?.len()
-            && sha256_file(&guard)? == sha256_file(&exe)?
-        {
-            found.push(
-                "start_protected_game.exe was replaced with the game itself, which turns anti-cheat off."
-                    .into(),
-            );
+        } else if is_fake_guard(game, install, &guard)? {
+            found.push("start_protected_game.exe was replaced, which turns anti-cheat off.".into());
         }
     }
     Ok(found)

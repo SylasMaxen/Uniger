@@ -23,6 +23,7 @@ pub mod souls;
 pub mod steam;
 pub mod sync;
 pub mod thunderstore;
+pub mod vanilla;
 
 /// Reports progress of a long operation: a message, then done/total steps.
 pub type Progress<'a> = &'a (dyn Fn(&str, usize, usize) + Sync);

@@ -2,10 +2,10 @@
 
 use crate::Progress;
 use crate::deploy;
-use crate::fsutil::{now_millis, sha256_file, validate_profile_name, walk_files};
+use crate::fsutil::{now_millis, sha256_file, slashed, validate_profile_name, walk_files};
 use crate::games::{GAMES, Game, GameId};
 use crate::gist::{self, Gists, Tokens};
-use crate::holding::{self, Held};
+use crate::holding::{self, Held, StandIn};
 use crate::installed::{self, Found, FoundKind, Left};
 use crate::launch::{self, Plan};
 use crate::me3;
@@ -17,6 +17,7 @@ use crate::souls::{self, SoulsMod, SoulsProfile};
 use crate::steam;
 use crate::sync::{self, Change, Content, LINK_FILE, Link, Pack, PackMod, Role};
 use crate::thunderstore::{Client, Hit, Index, Sort};
+use crate::vanilla;
 use anyhow::{Context, Result, bail};
 use serde::Serialize;
 use std::collections::BTreeMap;
@@ -137,6 +138,15 @@ pub struct InstalledView {
     pub left: Vec<Left>,
     /// Files moved out earlier, which can be put back.
     pub held: Vec<Held>,
+}
+
+/// What the vanilla switch would move out of the game folder, or has moved.
+#[derive(Debug, Default, Serialize)]
+pub struct VanillaView {
+    pub groups: Vec<vanilla::Group>,
+    pub held: Vec<Held>,
+    /// Signs of mods that the switch can't deal with.
+    pub left: Vec<String>,
 }
 
 /// A shared profile, shown to the player before anything is installed.
@@ -462,6 +472,7 @@ impl Manager {
     pub fn switch(&self, game: GameId, target: Option<&str>) -> Result<Vec<String>> {
         let mut s = self.lock();
         self.ensure_closed(game)?;
+        s.state.entry(game).or_default().return_to = None;
         self.apply(&mut s, game, target)
     }
 
@@ -634,10 +645,11 @@ impl Manager {
     pub fn installed_mods(&self, game: GameId) -> Result<InstalledView> {
         let s = self.lock();
         game.souls()?;
-        let held = holding::list(&self.holding(game))?;
+        let mut held = holding::list(&self.holding(game))?;
         let Some(dir) = self.game_folder(&s, game) else {
             return Ok(InstalledView { held, ..Default::default() });
         };
+        held.extend(holding::list(&vanilla::set_aside(&dir))?);
         let scan = installed::scan(game, &dir)?;
         Ok(InstalledView { found: scan.found, left: scan.left, held })
     }
@@ -697,7 +709,8 @@ impl Manager {
         fs::rename(&dir, &target).context("The new profile's folder couldn't be created.")?;
         progress("Moving the originals", chosen.len(), chosen.len());
         if !out.is_empty()
-            && let Err(e) = holding::take_out(&self.holding(game), now_millis(), name, &install, &out)
+            && let Err(e) =
+                holding::take_out(&self.holding(game), now_millis(), Some(name), &install, &out, None)
         {
             let _ = fs::remove_dir_all(&target);
             return Err(e);
@@ -712,17 +725,93 @@ impl Manager {
         Ok(notes)
     }
 
-    /// Moves files that an import took out back into the game folder.
-    pub fn put_back(&self, game: GameId, id: &str) -> Result<Vec<String>> {
-        let _s = self.lock();
-        self.ensure_closed(game)?;
-        holding::put_back(&self.holding(game), id)
+    /// The folder that holds `id`: Uniger's own, or the one beside the game.
+    fn holder_of(&self, s: &Settings, game: GameId, id: &str) -> Result<PathBuf> {
+        if let Some(dir) = self.game_folder(s, game) {
+            let beside = vanilla::set_aside(&dir);
+            if holding::list(&beside)?.iter().any(|h| h.id == id) {
+                return Ok(beside);
+            }
+        }
+        Ok(self.holding(game))
     }
 
-    /// Deletes files that an import took out.
+    /// Moves files that were taken out back into the game folder.
+    pub fn put_back(&self, game: GameId, id: &str) -> Result<Vec<String>> {
+        let s = self.lock();
+        self.ensure_closed(game)?;
+        holding::put_back(&self.holder_of(&s, game, id)?, id)
+    }
+
+    /// Deletes files that were taken out.
     pub fn discard_held(&self, game: GameId, id: &str) -> Result<()> {
-        let _s = self.lock();
-        holding::discard(&self.holding(game), id)
+        let s = self.lock();
+        holding::discard(&self.holder_of(&s, game, id)?, id)
+    }
+
+    // ---- The vanilla switch ----------------------------------------------------
+
+    pub fn vanilla_view(&self, game: GameId) -> Result<VanillaView> {
+        let s = self.lock();
+        game.souls()?;
+        let Some(dir) = self.game_folder(&s, game) else { return Ok(VanillaView::default()) };
+        let groups = vanilla::plan(game, &dir)?.groups;
+        // What the switch will deal with isn't worth a warning.
+        let left = if groups.is_empty() { souls::leftovers(game, &dir)? } else { Vec::new() };
+        Ok(VanillaView { groups, held: holding::list(&vanilla::set_aside(&dir))?, left })
+    }
+
+    /// Moves everything that isn't the game's own out of the game folder and
+    /// switches to vanilla. Returns notes for the player.
+    pub fn make_vanilla(&self, game: GameId, progress: Progress) -> Result<Vec<String>> {
+        let mut s = self.lock();
+        game.souls()?;
+        self.ensure_closed(game)?;
+        let install = self.need_game_folder(&s, game)?;
+        let plan = vanilla::plan(game, &install)?;
+        let mut files = Vec::new();
+        for (i, file) in plan.files.iter().enumerate() {
+            progress("Checking your mods", i, plan.files.len());
+            files.push((file.clone(), sha256_file(&install.join(file))?));
+        }
+        let stand_in = plan.stand_in.map(|(from, to)| {
+            let sha256 = files.iter().find(|(f, _)| *f == from).map(|(_, h)| h.clone()).unwrap_or_default();
+            StandIn { from: slashed(&from), to: slashed(&to), sha256 }
+        });
+        // This also backs up the saves.
+        let before = s.active(game).map(String::from);
+        let mut notes = self.apply(&mut s, game, None)?;
+        if before.is_some() {
+            s.state.entry(game).or_default().return_to = before;
+            self.store(&s)?;
+        }
+        if !files.is_empty() {
+            progress("Setting your mods aside", files.len(), files.len());
+            holding::take_out(&vanilla::set_aside(&install), now_millis(), None, &install, &files, stand_in)?;
+        }
+        notes.extend(souls::leftovers(game, &install)?);
+        Ok(notes)
+    }
+
+    /// Undoes [`Self::make_vanilla`], including the switch to vanilla.
+    pub fn undo_vanilla(&self, game: GameId) -> Result<Vec<String>> {
+        let mut s = self.lock();
+        self.ensure_closed(game)?;
+        let root = vanilla::set_aside(&self.need_game_folder(&s, game)?);
+        Saves::new(game, &self.folders.app_data, &self.backups())?
+            .backup("Before putting mods back", true)?;
+        let mut notes = Vec::new();
+        // Newest first, so a file that was set aside twice comes back as it last was.
+        for held in holding::list(&root)? {
+            notes.extend(holding::put_back(&root, &held.id)?);
+        }
+        let back = s.state.entry(game).or_default().return_to.take();
+        let profiles = Self::profile_names(&self.profiles_root(&s, game))?;
+        match back.filter(|b| s.active(game).is_none() && profiles.contains(b)) {
+            Some(back) => notes.extend(self.apply(&mut s, game, Some(&back))?),
+            None => self.store(&s)?,
+        }
+        Ok(notes)
     }
 
     fn backups(&self) -> PathBuf {

@@ -18,10 +18,22 @@ const RECORD: &str = "record.json";
 #[serde(rename_all = "camelCase")]
 struct Record {
     created: u64,
-    /// The profile that got copies of the mods.
-    profile: String,
+    /// The profile that got copies of the mods, or none if they were only set
+    /// aside to make the game vanilla.
+    profile: Option<String>,
     game_dir: PathBuf,
     files: Vec<Entry>,
+    #[serde(default)]
+    stand_in: Option<StandIn>,
+}
+
+/// A held file that is also copied back under another held file's name, because
+/// the game needs it there: a mod had renamed the original.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StandIn {
+    pub from: String,
+    pub to: String,
+    pub sha256: String,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -36,7 +48,8 @@ struct Entry {
 pub struct Held {
     pub id: String,
     pub created: u64,
-    pub profile: String,
+    /// None if the files were set aside to make the game vanilla.
+    pub profile: Option<String>,
     pub files: usize,
 }
 
@@ -89,9 +102,10 @@ fn move_file(from: &Path, to: &Path) -> Result<()> {
 pub fn take_out(
     root: &Path,
     created: u64,
-    profile: &str,
+    profile: Option<&str>,
     game_dir: &Path,
     files: &[(PathBuf, String)],
+    stand_in: Option<StandIn>,
 ) -> Result<()> {
     let dir = (0..)
         .map(|n| root.join(format!("{created}-{n}")))
@@ -99,24 +113,34 @@ pub fn take_out(
         .expect("there is always a free number");
     let record = Record {
         created,
-        profile: profile.to_string(),
+        profile: profile.map(String::from),
         game_dir: game_dir.to_path_buf(),
         files: files.iter().map(|(p, h)| Entry { path: slashed(p), sha256: h.clone() }).collect(),
+        stand_in,
     };
     write_atomic(&dir.join(RECORD), &serde_json::to_vec_pretty(&record)?)?;
-    for (rel, _) in files {
-        if let Err(e) = move_file(&game_dir.join(rel), &dir.join("files").join(rel)) {
-            let e = e.context(format!("moving {}", game_dir.join(rel).display()));
-            return match restore(&dir) {
-                Ok(_) => Err(e),
-                Err(undo) => Err(e.context(format!("The moved files are in {}: {undo:#}", dir.display()))),
-            };
-        }
+    if let Err(e) = move_all(&dir, &record) {
+        return match restore(&dir) {
+            Ok(_) => Err(e),
+            Err(undo) => Err(e.context(format!("The moved files are in {}: {undo:#}", dir.display()))),
+        };
     }
     for (rel, _) in files {
         if let Some(parent) = game_dir.join(rel).parent() {
             remove_empty_parents(parent, game_dir);
         }
+    }
+    Ok(())
+}
+
+fn move_all(dir: &Path, record: &Record) -> Result<()> {
+    let held = dir.join("files");
+    for entry in &record.files {
+        let from = record.game_dir.join(&entry.path);
+        move_file(&from, &held.join(&entry.path)).with_context(|| format!("moving {}", from.display()))?;
+    }
+    if let Some(s) = &record.stand_in {
+        copy_atomic(&held.join(&s.from), &record.game_dir.join(&s.to))?;
     }
     Ok(())
 }
@@ -131,6 +155,20 @@ fn restore(dir: &Path) -> Result<Vec<String>> {
     let record = read(dir)?;
     if !record.game_dir.is_dir() {
         bail!("{} no longer exists. The files are in {}.", record.game_dir.display(), dir.display());
+    }
+    if let Some(s) = &record.stand_in {
+        let (from, to) = (safe_relative(&s.from)?, safe_relative(&s.to)?);
+        let target = record.game_dir.join(&to);
+        let still_kept = |rel: &Path| dir.join("files").join(rel).is_file();
+        // Only the copy made here is removed, and only while its original exists.
+        // A newer file from a game update stays.
+        if still_kept(&to)
+            && (still_kept(&from) || record.game_dir.join(&from).is_file())
+            && target.is_file()
+            && sha256_file(&target)? == s.sha256
+        {
+            fs::remove_file(&target).with_context(|| format!("removing {}", target.display()))?;
+        }
     }
     let mut warnings = Vec::new();
     let mut keep = false;
@@ -153,6 +191,7 @@ fn restore(dir: &Path) -> Result<Vec<String>> {
         warnings.push(format!("The originals of those files are still in {}.", dir.display()));
     } else {
         fs::remove_dir_all(dir)?;
+        remove_if_empty(dir.parent());
     }
     Ok(warnings)
 }
@@ -160,7 +199,15 @@ fn restore(dir: &Path) -> Result<Vec<String>> {
 /// Deletes held files for good.
 pub fn discard(root: &Path, id: &str) -> Result<()> {
     let dir = find(root, id)?;
-    fs::remove_dir_all(&dir).with_context(|| format!("removing {}", dir.display()))
+    fs::remove_dir_all(&dir).with_context(|| format!("removing {}", dir.display()))?;
+    remove_if_empty(Some(root));
+    Ok(())
+}
+
+fn remove_if_empty(dir: Option<&Path>) {
+    if let Some(dir) = dir {
+        let _ = fs::remove_dir(dir);
+    }
 }
 
 #[cfg(test)]
@@ -183,7 +230,7 @@ mod tests {
     #[test]
     fn files_go_out_and_come_back() {
         let (_tmp, game, root, files) = rig();
-        take_out(&root, 1, "Run", &game, &files).unwrap();
+        take_out(&root, 1, Some("Run"), &game, &files, None).unwrap();
         assert!(!game.join("mod").exists() && !game.join("loader.dll").exists());
         assert!(game.join("game.exe").is_file());
         let held = list(&root).unwrap();
@@ -198,14 +245,14 @@ mod tests {
     fn a_failed_move_puts_everything_back() {
         let (_tmp, game, root, mut files) = rig();
         files.push(("gone.dll".into(), String::new()));
-        assert!(take_out(&root, 1, "Run", &game, &files).is_err());
+        assert!(take_out(&root, 1, Some("Run"), &game, &files, None).is_err());
         assert!(game.join("mod/parts/a.dcx").is_file() && game.join("loader.dll").is_file());
     }
 
     #[test]
     fn an_interrupted_move_can_be_undone() {
         let (_tmp, game, root, files) = rig();
-        take_out(&root, 1, "Run", &game, &files).unwrap();
+        take_out(&root, 1, Some("Run"), &game, &files, None).unwrap();
         // As if it stopped after copying a file but before deleting the original.
         fs::write(game.join("loader.dll"), "loader.dll").unwrap();
         assert!(put_back(&root, "1-0").unwrap().is_empty());
@@ -215,12 +262,44 @@ mod tests {
     #[test]
     fn a_newer_file_is_never_overwritten() {
         let (_tmp, game, root, files) = rig();
-        take_out(&root, 1, "Run", &game, &files).unwrap();
+        take_out(&root, 1, Some("Run"), &game, &files, None).unwrap();
         fs::write(game.join("loader.dll"), "newer").unwrap();
         assert_eq!(put_back(&root, "1-0").unwrap().len(), 2);
         assert_eq!(fs::read_to_string(game.join("loader.dll")).unwrap(), "newer");
         assert_eq!(fs::read_to_string(root.join("1-0/files/loader.dll")).unwrap(), "loader.dll");
         discard(&root, "1-0").unwrap();
         assert!(list(&root).unwrap().is_empty());
+    }
+
+    /// `guard` is a mod's fake, and `guard.original` the game's own file.
+    fn swapped() -> (tempfile::TempDir, PathBuf, PathBuf) {
+        let (tmp, game, root, _) = rig();
+        let files = [("guard", "fake"), ("guard.original", "real")].map(|(p, text)| {
+            fs::write(game.join(p), text).unwrap();
+            (PathBuf::from(p), sha256_bytes(text.as_bytes()))
+        });
+        let stand_in =
+            StandIn { from: "guard.original".into(), to: "guard".into(), sha256: files[1].1.clone() };
+        take_out(&root, 1, None, &game, &files, Some(stand_in)).unwrap();
+        assert_eq!(fs::read_to_string(game.join("guard")).unwrap(), "real");
+        assert!(!game.join("guard.original").exists());
+        (tmp, game, root)
+    }
+
+    #[test]
+    fn a_renamed_original_goes_back_in_place_and_can_be_undone() {
+        let (_tmp, game, root) = swapped();
+        assert!(put_back(&root, "1-0").unwrap().is_empty());
+        assert_eq!(fs::read_to_string(game.join("guard")).unwrap(), "fake");
+        assert_eq!(fs::read_to_string(game.join("guard.original")).unwrap(), "real");
+        assert!(!root.exists());
+    }
+
+    #[test]
+    fn a_game_update_is_kept_instead_of_the_fake() {
+        let (_tmp, game, root) = swapped();
+        fs::write(game.join("guard"), "updated").unwrap();
+        assert_eq!(put_back(&root, "1-0").unwrap().len(), 2);
+        assert_eq!(fs::read_to_string(game.join("guard")).unwrap(), "updated");
     }
 }
