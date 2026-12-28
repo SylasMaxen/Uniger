@@ -133,6 +133,8 @@ struct Me3Profile<'a> {
     savefile: &'a str,
     #[serde(rename = "start_online")]
     start_online: bool,
+    #[serde(rename = "disable_arxan", skip_serializing_if = "std::ops::Not::not")]
+    disable_arxan: bool,
     supports: Vec<Me3Game<'a>>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     packages: Vec<Me3Package>,
@@ -429,7 +431,33 @@ impl SoulsProfile {
             .collect())
     }
 
-    fn me3_profile<'a>(&'a self, souls: &'a Souls) -> Me3Profile<'a> {
+    /// Whether an enabled mod comes with a .me3 file that turns off Arxan, the
+    /// game's check for changes to its own code. Without this the game can crash
+    /// at startup once such a mod has changed that code. It isn't anti-cheat,
+    /// which me3 never starts. The rest of a mod's .me3 file is ignored, above
+    /// all `start_online`.
+    fn needs_arxan_off(&self, dir: &Path) -> Result<bool> {
+        #[derive(Deserialize)]
+        struct Shipped {
+            #[serde(default)]
+            disable_arxan: bool,
+        }
+        for m in self.mods.iter().filter(|m| m.enabled && m.parts.iter().any(|p| p.enabled)) {
+            let folder = dir.join("mods").join(&m.id);
+            for file in walk_files(&folder)? {
+                if file.extension().is_some_and(|e| e.eq_ignore_ascii_case("me3"))
+                    && let Ok(text) = fs::read_to_string(folder.join(&file))
+                    && toml::from_str::<Shipped>(text.trim_start_matches('\u{feff}'))
+                        .is_ok_and(|s| s.disable_arxan)
+                {
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(false)
+    }
+
+    fn me3_profile<'a>(&'a self, souls: &'a Souls, disable_arxan: bool) -> Me3Profile<'a> {
         let path = |m: &SoulsMod, p: &Part| format!("mods/{}/{}", m.id, p.path);
         Me3Profile {
             profile_version: "v1",
@@ -437,6 +465,7 @@ impl SoulsProfile {
             // Uniger has no setting for this on purpose: modded saves must not
             // reach the official servers.
             start_online: false,
+            disable_arxan,
             supports: vec![Me3Game { game: souls.me3_name }],
             packages: self
                 .enabled_parts(PartKind::Assets)
@@ -456,7 +485,10 @@ impl SoulsProfile {
             bail!("This profile points at the vanilla save, so it won't be started.");
         }
         let path = dir.join(ME3_FILE);
-        write_atomic(&path, toml::to_string(&self.me3_profile(souls))?.as_bytes())?;
+        write_atomic(
+            &path,
+            toml::to_string(&self.me3_profile(souls, self.needs_arxan_off(dir)?))?.as_bytes(),
+        )?;
         Ok(path)
     }
 }
@@ -677,5 +709,20 @@ path = "mods/cool-mod-v1-2/tweak.dll"
         fs::write(game.join("dinput8.dll"), "").unwrap();
         fs::create_dir(game.join("parts")).unwrap();
         assert_eq!(leftovers(GameId::EldenRing, tmp.path()).unwrap().len(), 3);
+    }
+
+    #[test]
+    fn a_mod_can_ask_for_arxan_to_be_turned_off_but_not_for_going_online() {
+        let (tmp, dir, mut p) = profile();
+        let me3 = "\u{feff}profileVersion = \"v1\"\ndisable_arxan = true\nstart_online = true\n";
+        let files = [("Mod/mod.me3", me3.as_bytes()), ("Mod/mod.dll", b"x"), ("Mod/mod/parts/a.dcx", b"x")];
+        let archive = tmp.path().join("Mod.zip");
+        fs::write(&archive, write_zip(files).unwrap()).unwrap();
+        let id = p.add_mod(&dir, &archive).unwrap().id.clone();
+        let written =
+            |p: &SoulsProfile| fs::read_to_string(p.write_me3(&dir, GameId::EldenRing).unwrap()).unwrap();
+        assert!(written(&p).contains("disable_arxan = true") && written(&p).contains("start_online = false"));
+        p.set_enabled(&dir, &id, false).unwrap();
+        assert!(!written(&p).contains("disable_arxan"));
     }
 }
