@@ -12,6 +12,8 @@ A Windows mod manager for Elden Ring, Dark Souls III and Risk of Rain 2. Each ga
 | **Dark Souls III** | Started by Steam with your original save | Started by me3, off the official servers, with the profile's own save |
 | **Risk of Rain 2** | Loader files removed from the game folder | Started by Steam with BepInEx pointed at the profile |
 
+If a mod's own `.me3` file sets `disable_arxan`, Uniger passes that on. Such mods change the game's code, and the game can crash at startup if its check for changes is left on.
+
 Dark Souls III has no anti-cheat program to turn on or off. Risk of Rain 2 profiles all share the game's normal save.
 
 ## Safety rules
